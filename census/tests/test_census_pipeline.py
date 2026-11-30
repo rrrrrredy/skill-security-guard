@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import closing, redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, redirect_stderr, redirect_stdout
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -46,6 +47,7 @@ class MockHub:
         self.repos = {}
         self.forks = set()
         self.calls = Counter()
+        self.authenticated_paths = set()
         self.search = lambda query, page: {"total_count": 0, "incomplete_results": False, "items": []}
         self.faults = []
 
@@ -54,6 +56,8 @@ class MockHub:
                 parsed = urlsplit(handler.path)
                 params = parse_qs(parsed.query)
                 self.calls[parsed.path] += 1
+                if handler.headers.get("Authorization"):
+                    self.authenticated_paths.add(parsed.path)
                 status, headers, data = self.respond(parsed.path, params)
                 if not isinstance(data, bytes):
                     data = json.dumps(data).encode()
@@ -143,11 +147,11 @@ class Pipeline(unittest.TestCase):
             }
         }), encoding="utf-8")
 
-    def collect(self, *extra):
+    def collect(self, *extra, github=None):
         args = ["--manifest", str(self.manifest), "--output-dir", str(self.out), "--state-db", str(self.db),
                 "--checkpoint-dir", str(self.ckpt), "--checkpoint-every", "2"]
         with redirect_stdout(io.StringIO()):
-            return collector.main([*args, *extra], github=GitHub(self.hub.url))
+            return collector.main([*args, *extra], github=github or GitHub(self.hub.url))
 
     def test_rate_limits_wait_for_primary_secondary_and_proactive_exhaustion(self):
         now = [1000.0]
@@ -172,6 +176,120 @@ class Pipeline(unittest.TestCase):
         self.assertGreaterEqual(waits[3], 60)
         with self.assertRaises(HTTPError):
             client.json("/test")
+
+    def test_repo_denials_at_metadata_commit_and_codeload_do_not_stop_collection(self):
+        names = ["org/blocked", "org/dmca", "org/archive", "org/ok"]
+        self.config(names)
+        for name in names:
+            self.hub.repo(name, {"SKILL.md": skill("example")})
+        download = MockHub()
+        self.addCleanup(download.close)
+        download.respond = lambda path, params: (
+            403, {"X-RateLimit-Remaining": "24"}, {"message": "Repository access blocked"})
+        original = self.hub.respond
+        def respond(path, params):
+            if path == "/repos/org/blocked":
+                return 403, {}, {"message": "Repository disabled"}
+            if path == "/repos/org/dmca/commits/main":
+                return 451, {}, {"message": "DMCA takedown"}
+            if path.startswith("/repos/org/archive/tarball/"):
+                return 302, {"Location": download.url + "/tar/gone?signature=fixture-signed"}, b""
+            return original(path, params)
+        self.hub.respond = respond
+        self.assertEqual(self.collect("--workers", "4", github=GitHub(self.hub.url, "fixture-token")), 0)
+        with closing(sqlite3.connect(self.db)) as db:
+            rows = {name: (status, reason) for name, status, reason in db.execute("SELECT name,status,reason FROM repos")}
+        self.assertEqual(rows["org/ok"], ("done", None))
+        for name, message in zip(names[:3], ("Repository disabled", "DMCA takedown", "Repository access blocked")):
+            self.assertEqual(rows[name][0], "unavailable")
+            self.assertIn(message, rows[name][1])
+        self.assertIn(download.url.split("//")[1] + "/tar/gone", rows["org/archive"][1])
+        self.assertNotIn("fixture-signed", rows["org/archive"][1])
+        self.assertIn("/repos/org/archive", self.hub.authenticated_paths)
+        self.assertEqual(download.calls["/tar/gone"], 1)
+        self.assertFalse(download.authenticated_paths)
+
+    def test_rate_limit_blocks_other_resources_and_in_flight_redirect_until_release(self):
+        now = [1000.]
+        waiting = set()
+        lock = threading.Lock()
+        gate_hit, all_waiting, redirect_started, send_redirect, release = (threading.Event() for _ in range(5))
+        def sleep(delay):
+            with lock:
+                waiting.add(threading.get_ident())
+                gate_hit.set()
+                if len(waiting) == 3:
+                    all_waiting.set()
+            if not release.wait(5):
+                raise AssertionError("test clock was not advanced")
+        def respond(path, params):
+            if path == "/archive":
+                redirect_started.set()
+                send_redirect.wait(5)
+                return 302, {"Location": self.hub.url + "/download"}, b""
+            if path == "/limited" and self.hub.calls[path] == 1:
+                return 403, {"X-RateLimit-Remaining": "42"}, {"message": "abuse safeguard"}
+            return 200, {}, {"ok": True}
+        self.hub.respond = respond
+        client = GitHub(self.hub.url, now=lambda: now[0], sleep=sleep)
+        with ThreadPoolExecutor(3) as pool:
+            archive = pool.submit(client.json, "/archive")
+            try:
+                self.assertTrue(redirect_started.wait(5))
+                limited = pool.submit(client.json, "/limited")
+                self.assertTrue(gate_hit.wait(5))
+                search = pool.submit(client.json, "/search/code")
+                send_redirect.set()
+                self.assertTrue(all_waiting.wait(5))
+                self.assertEqual((self.hub.calls["/search/code"], self.hub.calls["/download"]), (0, 0))
+            finally:
+                now[0] += 3600
+                send_redirect.set()
+                release.set()
+            for pending in (archive, limited, search):
+                self.assertEqual(pending.result(), {"ok": True})
+
+    def test_exhausted_limit_keeps_pin_truncates_wal_and_reports_redacted_evidence(self):
+        self.config(["org/ok"], query=True)
+        self.hub.repo("org/ok", {"SKILL.md": skill("ok")})
+        sha = self.hub.repo("org/limited", {"SKILL.md": skill("later")})
+        self.hub.search = lambda q, page: results(1, page, "org/limited")
+        path = f"/repos/org/limited/tarball/{sha}"
+        original = self.hub.respond
+        def respond(target, params):
+            if target == path:
+                return 403, {"X-RateLimit-Remaining": "8", "Retry-After": "3"}, {
+                    "message": "secondary rate limit; fixture-token https://site.invalid/a?sig=secret-url " +
+                               "x" * 220 + "TRAILER"}
+            return original(target, params)
+        self.hub.respond = respond
+        now = [1000.]
+        def sleep(seconds):
+            now[0] += seconds
+        client = GitHub(self.hub.url, "fixture-token", now=lambda: now[0], sleep=sleep)
+        error = io.StringIO()
+        with closing(sqlite3.connect(self.db)) as keeper:
+            self.assertEqual(keeper.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+            keeper.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            with redirect_stderr(error):
+                self.assertEqual(self.collect("--workers", "4", github=client), 1)
+            wal = Path(str(self.db) + "-wal")
+            self.assertFalse(wal.exists() and wal.stat().st_size)
+            with closing(sqlite3.connect(self.ckpt / "latest.sqlite3")) as checkpoint:
+                self.assertEqual(checkpoint.execute("PRAGMA quick_check").fetchone(), ("ok",))
+                self.assertEqual(dict(checkpoint.execute("SELECT name,status FROM repos")),
+                                 {"org/ok": "done", "org/limited": "pending"})
+                self.assertEqual(checkpoint.execute("SELECT repo FROM packages").fetchall(), [("org/ok",)])
+        self.assertGreater(self.hub.calls[path], 6)
+        message = error.getvalue()
+        for want in ("HTTP Error 403: rate_limited", self.hub.url.split("//")[1] + path,
+                     "Retry-After=3", "X-RateLimit-Remaining=8", "secondary rate limit", "retry_at="):
+            self.assertIn(want, message)
+        for secret in ("fixture-token", "secret-url", "TRAILER"):
+            self.assertNotIn(secret, message)
+        self.hub.respond = original
+        self.assertEqual(self.collect("--workers", "4"), 0)
+        self.assertEqual(self.hub.calls["/repos/org/limited/commits/main"], 1)
 
     def test_bisect_over_1000_paging_resume_checkpoint_and_one_archive_per_repo(self):
         self.config(["org/one"], [{"repo": "reg/list", "indexes": ["README.md"], "directories": ["catalog"]}], True)

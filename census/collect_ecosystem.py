@@ -25,7 +25,7 @@ from zipfile import BadZipFile
 from collection_state import (TIERS, Checkpoints, add_repo, add_shard, canonicalize, initialize,
                               progress, save_snapshot, without_fork_qualifier)
 from corpus_layout import buckets, tree_path
-from github_source import GitHub, repository_name
+from github_source import GitHub, GitHubHTTPError, repository_name
 from package_store import BulkMirror, InvalidPackage, capture, publish
 
 DEFAULT_MANIFEST = Path(__file__).with_name("sources_manifest.json")
@@ -145,9 +145,10 @@ def prepare_repo(db, github, row, wild_limit):
 
 def repo_failure(db, name, exc):
     if isinstance(exc, HTTPError):
-        if exc.code not in (404, 409, 410, 451):
+        access_denied = isinstance(exc, GitHubHTTPError) and exc.code == 403 and not exc.rate_limited
+        if exc.code not in (404, 409, 410, 451) and not access_denied:
             raise exc
-        mark(db, name, "unavailable", f"GitHub HTTP {exc.code}")
+        mark(db, name, "unavailable", str(exc))
     elif isinstance(exc, BulkMirror):
         # A registry may have promoted this repo while its wild snapshot was being staged.
         if not is_trusted(db, name):
@@ -291,10 +292,10 @@ def main(argv=None, *, github=None):
             summary = {"disk_trees": counts[0], "missing_repos": counts[1]} if counts is not None else {}
             try:
                 timed_out = collect_work(db, github, manifest, output, snapshots, args, deadline)
-                if timed_out and db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
-                    raise sqlite3.OperationalError("WAL checkpoint is busy")
             finally:
                 snapshots.save(db, final=True)
+                if db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                    raise sqlite3.OperationalError("WAL checkpoint is busy")
             if timed_out:
                 print(json.dumps({**summary, "time_limit_reached": True}))
                 return EXIT_TIME_LIMIT_REACHED
