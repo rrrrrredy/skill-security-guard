@@ -8,9 +8,8 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import stat
-import tempfile
+import tarfile
 import unicodedata
-from zipfile import ZipInfo
 
 from github_source import repository_name
 from corpus_layout import tree_path
@@ -32,30 +31,33 @@ class BulkMirror(Exception):
         self.skill_count = skill_count
 
 
+def entries(archive):
+    if isinstance(archive, tarfile.TarFile):
+        for info in archive.getmembers():
+            yield info.name, info.isdir(), info
+    else:
+        for info in archive.infolist():
+            yield info.orig_filename, info.is_dir(), info
+
+
 def wild_skill_count(archive):
-    # Only inspect central-directory names. A Git tree has one entry per path.
-    roots = set()
-    for info in archive.infolist():
-        name = info.orig_filename
-        if name.endswith("/SKILL.md") and not EXCLUDED.intersection(name.split("/")[1:-1]):
-            roots.add(name)
-    return len(roots)
+    return len({name for name, directory, _ in entries(archive) if not directory and
+                name.endswith("/SKILL.md") and not EXCLUDED.intersection(name.split("/")[1:-1])})
 
 
 def members(archive):
     result = {}
     wrapper = None
-    for info in archive.infolist():
-        name = info.orig_filename
+    for name, directory, info in entries(archive):
         parts = name.removesuffix("/").split("/")
         if ("\\" in name or "\0" in name or PureWindowsPath(name).drive or
                 any(part in {"", ".", ".."} for part in parts)):
             raise InvalidPackage("unsafe repository archive path")
         if wrapper is None:
             wrapper = parts[0]
-        if parts[0] != wrapper or (len(parts) == 1 and not info.is_dir()):
+        if parts[0] != wrapper or (len(parts) == 1 and not directory):
             raise InvalidPackage("expected one GitHub archive wrapper")
-        if info.is_dir():
+        if directory:
             continue
         if EXCLUDED.intersection(parts[1:]):
             continue
@@ -66,18 +68,37 @@ def members(archive):
     return result
 
 
-def regular(info: ZipInfo):
+def regular(info):
+    if isinstance(info, tarfile.TarInfo):
+        return info.isreg()
     return not (info.flag_bits & 1) and stat.S_IFMT(info.external_attr >> 16) in (0, stat.S_IFREG)
 
 
+def member_size(info):
+    return info.size if isinstance(info, tarfile.TarInfo) else info.file_size
+
+
+def read_member(archive, info, limit):
+    stream = archive.extractfile(info) if isinstance(info, tarfile.TarInfo) else archive.open(info)
+    with stream:
+        return stream.read(limit + 1)
+
+
+def tree_digest(records):
+    tree = hashlib.sha256()
+    for name, size, digest in sorted(records):
+        encoded = name.encode("utf-8")
+        tree.update(len(encoded).to_bytes(8, "big") + encoded + size.to_bytes(8, "big") + bytes.fromhex(digest))
+    return "sha256:" + tree.hexdigest()
+
+
 def inventory(archive, files):
-    if sum(info.file_size for _, info in files) > MAX_SKILL_BYTES:
+    if sum(member_size(info) for _, info in files) > MAX_SKILL_BYTES:
         raise InvalidPackage("skill exceeds 10 MiB")
     seen = {}
     records = []
     payloads = []
     total = 0
-    tree = hashlib.sha256()
     for rel, info in sorted(files, key=lambda pair: pair[0].as_posix()):
         if not regular(info):
             raise InvalidPackage("skill contains a link, encrypted entry or special file")
@@ -92,63 +113,74 @@ def inventory(archive, files):
             kind = "file" if len(parents) == len(rel.parts) else "directory"
             if seen.setdefault(identity, (spelling, kind)) != (spelling, kind):
                 raise InvalidPackage("case, Unicode or file/directory path collision")
-        with archive.open(info) as source:
-            data = source.read(MAX_SKILL_BYTES - total + 1)
+        data = read_member(archive, info, MAX_SKILL_BYTES - total)
         size = len(data)
         total += size
         if total > MAX_SKILL_BYTES:
             raise InvalidPackage("skill exceeds 10 MiB")
-        if size != info.file_size:
+        if size != member_size(info):
             raise InvalidPackage("member length mismatch")
-        name = rel.as_posix()
-        digest = hashlib.sha256(data)
-        encoded = name.encode("utf-8")
-        tree.update(len(encoded).to_bytes(8, "big") + encoded + size.to_bytes(8, "big") + digest.digest())
-        records.append([name, size, digest.hexdigest()])
+        records.append([rel.as_posix(), size, hashlib.sha256(data).hexdigest()])
         payloads.append((rel, data))
-    return records, "sha256:" + tree.hexdigest(), payloads
+    return records, tree_digest(records), payloads
 
 
-def same_publication(dest, files):
-    if dest.is_symlink() or not dest.is_dir():
+def matches_tree(root, digest):
+    """Recompute the scanner's digest from regular files; propagate disk I/O errors."""
+    records = []
+    total = 0
+    try:
+        if not stat.S_ISDIR(root.lstat().st_mode) or not stat.S_ISREG((root / "SKILL.md").lstat().st_mode):
+            return False
+        pending = [root]
+        while pending:
+            with os.scandir(pending.pop()) as children:
+                for entry in children:
+                    path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                        continue
+                    info = entry.stat(follow_symlinks=False)
+                    total += info.st_size
+                    if not stat.S_ISREG(info.st_mode) or total > MAX_SKILL_BYTES:
+                        return False
+                    with path.open("rb") as stream:
+                        data = stream.read(info.st_size + 1)
+                    if len(data) != info.st_size:
+                        return False
+                    records.append((path.relative_to(root).as_posix(), len(data), hashlib.sha256(data).hexdigest()))
+    except FileNotFoundError:
         return False
-    expected = {name: (size, digest) for name, size, digest in files}
-    for path in dest.rglob("*"):
-        if path.is_symlink():
-            return False
-        if path.is_dir():
-            continue
-        item = expected.pop(path.relative_to(dest).as_posix(), None)
-        if not item or path.stat().st_size != item[0] or hashlib.sha256(path.read_bytes()).hexdigest() != item[1]:
-            return False
-    return not expected
+    return tree_digest(records) == digest
 
 
-def publish(output, digest, files, payloads):
+def publish(output, digest, staged, *, repair):
     dest = output / "packages" / tree_path(digest)
     bucket = dest.parent
     bucket.mkdir(exist_ok=True)
     if bucket.is_symlink():
         raise OSError(f"symlink at corpus bucket {bucket}")
-    if not os.path.lexists(dest):
-        with tempfile.TemporaryDirectory(prefix=".skill-", dir=output) as scratch:
-            stage = Path(scratch) / "package"
-            stage.mkdir()
-            for rel, data in payloads:
-                target = stage.joinpath(*rel.parts)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(data)
-            try:
-                stage.rename(dest)
-                return
-            except OSError as exc:
-                if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
-                    raise
-    if not same_publication(dest, files):
-        raise OSError(f"existing corpus tree differs from its digest: {digest}")
+    if os.path.lexists(dest):
+        if matches_tree(dest, digest):
+            return
+        if not repair:
+            raise OSError(f"existing corpus tree differs from its digest: {digest}; use --reconcile-disk")
+        damaged = staged.with_suffix(".incomplete")
+        dest.rename(damaged)
+        try:
+            staged.rename(dest)
+        except OSError:
+            damaged.rename(dest)
+            raise
+        return
+    try:
+        staged.rename(dest)
+    except OSError as exc:
+        if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not matches_tree(dest, digest):
+            raise
 
 
-def capture(archive, repo, sha, registry, output, wild_limit=None):
+def capture(archive, repo, sha, registry, stage, wild_limit=None):
     if wild_limit is not None:
         count = wild_skill_count(archive)
         if count > wild_limit:
@@ -165,9 +197,9 @@ def capture(archive, repo, sha, registry, output, wild_limit=None):
             grouped[root].append((path.relative_to(root), info))
         if path.as_posix() in indexes or (path.parent in directories and path.suffix.lower() == ".md"
                                           and path.name != "SKILL.md"):
-            if not regular(info) or info.file_size > MAX_SKILL_BYTES:
+            if not regular(info) or member_size(info) > MAX_SKILL_BYTES:
                 raise InvalidPackage("invalid registry index")
-            for match in LINK.finditer(archive.read(info).decode("utf-8", "replace")):
+            for match in LINK.finditer(read_member(archive, info, MAX_SKILL_BYTES).decode("utf-8", "replace")):
                 linked.add(repository_name(match[1].removesuffix(".git")))
     packages = []
     rejected = []
@@ -181,7 +213,12 @@ def capture(archive, repo, sha, registry, output, wild_limit=None):
             rejected.append((skill_path, str(exc)))
             continue
         if digest not in published:
-            publish(output, digest, files, payloads)
+            directory = stage / tree_path(digest).name
+            directory.mkdir()
+            for rel, data in payloads:
+                target = directory.joinpath(*rel.parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
             published.add(digest)
         packages.append((key, skill_path, files, digest))
     return packages, rejected, linked

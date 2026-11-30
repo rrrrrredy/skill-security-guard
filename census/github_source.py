@@ -6,7 +6,9 @@ from email.utils import parsedate_to_datetime
 import json
 from pathlib import Path
 import re
+import tarfile
 import tempfile
+from threading import Lock
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -29,15 +31,22 @@ class GitHub:
         self.sleep = sleep
         self.now = now
         self.available = {}
+        self.lock = Lock()
 
-    def _wait(self, until):
-        delay = until - self.now()
-        if delay > 0:
+    def _defer(self, bucket, until):
+        with self.lock:
+            self.available[bucket] = max(until, self.available.get(bucket, 0))
+
+    def _wait(self, bucket):
+        while True:
+            with self.lock:
+                delay = self.available.get(bucket, 0) - self.now()
+            if delay <= 0:
+                return
             self.sleep(delay)
 
     def _open(self, path, params=None):
         bucket = "code_search" if path == "/search/code" else "core"
-        self._wait(self.available.get(bucket, 0))
         url = self.base + path + ("?" + urlencode(params) if params else "")
         request = Request(url, headers={"Accept": "application/vnd.github+json",
                                         "User-Agent": "skill-security-guard-census/5.3.0",
@@ -46,10 +55,12 @@ class GitHub:
         if self.token:
             request.add_unredirected_header("Authorization", "Bearer " + self.token)
         for attempt in range(6):
+            self._wait(bucket)
             try:
                 response = urlopen(request, timeout=90)
             except HTTPError as exc:
                 if exc.code not in (403, 429) or attempt == 5:
+                    exc.close()
                     raise
                 with exc:
                     message = exc.read(8192).decode("utf-8", "replace").lower()
@@ -67,11 +78,11 @@ class GitHub:
                     until = now + 60 * 2**attempt
                 if exhausted and h.get("X-RateLimit-Reset"):
                     until = max(until, float(h["X-RateLimit-Reset"]) + 1)
-                self._wait(until)
+                self._defer(bucket, until)
                 continue
             if response.headers.get("X-RateLimit-Remaining") == "0":
                 reset = response.headers.get("X-RateLimit-Reset")
-                self.available[bucket] = float(reset) + 1 if reset else self.now() + 60
+                self._defer(bucket, float(reset) + 1 if reset else self.now() + 60)
             return response
 
     def json(self, path, params=None):
@@ -79,10 +90,10 @@ class GitHub:
             return json.load(response)
 
     @contextmanager
-    def archive(self, repo: str, sha: str, scratch: Path):
-        # GitHub supplies the ZIP wrapper. Spool the repository once, independently of skill count.
+    def archive(self, repo: str, sha: str, scratch: Path, *, tarball=False):
+        kind = "tarball" if tarball else "zipball"
         with tempfile.TemporaryFile(dir=scratch) as spool:
-            with self._open(f"/repos/{repo}/zipball/{sha}") as response:
+            with self._open(f"/repos/{repo}/{kind}/{sha}") as response:
                 copied = 0
                 while chunk := response.read(1024 * 1024):
                     spool.write(chunk)
@@ -91,5 +102,5 @@ class GitHub:
                 if length is not None and copied != int(length):
                     raise OSError("incomplete repository archive download")
             spool.seek(0)
-            with ZipFile(spool) as archive:
+            with (tarfile.open(fileobj=spool, mode="r:gz") if tarball else ZipFile(spool)) as archive:
                 yield archive

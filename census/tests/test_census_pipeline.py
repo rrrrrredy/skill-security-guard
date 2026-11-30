@@ -14,6 +14,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -103,6 +104,15 @@ class MockHub:
             return 200, {}, {"sha": sha}
         if parts[3:] == ["zipball", sha]:
             return 200, {}, data
+        if parts[3:] == ["tarball", sha]:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(data)) as src, tarfile.open(fileobj=buf, mode="w:gz") as dest:
+                for entry in src.infolist():
+                    member = tarfile.TarInfo(entry.filename)
+                    payload = src.read(entry)
+                    member.size = len(payload)
+                    dest.addfile(member, io.BytesIO(payload))
+            return 200, {}, buf.getvalue()
         return 404, {}, {"message": "Not Found"}
 
 
@@ -216,6 +226,139 @@ class Pipeline(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as con:
             self.assertGreater(con.execute("SELECT count(*) FROM shards WHERE status='partial'").fetchone()[0], 0)
         self.assertEqual(len(list((self.out / "packages").glob("*/*/SKILL.md"))), 2)
+
+    def test_reconcile_rolls_back_all_owners_and_repairs_complete_trees(self):
+        names = ["org/a", "org/b", "org/intact"]
+        self.config(names, query=True)
+        for name in names[:2]:
+            self.hub.repo(name, {"shared/SKILL.md": skill("shared"), "shared/data": b"valid",
+                                 "own/SKILL.md": skill(name.split("/")[1])})
+        self.hub.repo(names[2], {"SKILL.md": skill("intact")})
+        self.assertEqual(self.collect(), 0)
+        def tree(digest):
+            key = digest.removeprefix("sha256:")
+            return self.out / "packages" / key[:2] / key
+        with closing(sqlite3.connect(self.db)) as db:
+            before = db.execute("SELECT repo,source,canonical_tree_sha256 FROM packages ORDER BY source").fetchall()
+            shards = db.execute("SELECT * FROM shards ORDER BY id").fetchall()
+            shared, = db.execute("SELECT canonical_tree_sha256 FROM packages WHERE skill_path='shared' LIMIT 1").fetchone()
+            lost, = db.execute("SELECT canonical_tree_sha256 FROM packages WHERE repo='org/a' AND skill_path='own'").fetchone()
+        (tree(shared) / "data").write_bytes(b"wrong")  # same length, SKILL.md still present
+        shutil.rmtree(tree(lost))
+        requests = self.hub.calls.copy()
+        with patch.object(collector, "monotonic", side_effect=iter([0] + [100] * 30)):
+            self.assertEqual(self.collect("--reconcile-disk", "--max-minutes", "1"), 3)
+        self.assertEqual(self.hub.calls, requests)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT DISTINCT repo FROM packages").fetchall(), [("org/intact",)])
+            self.assertEqual(db.execute("SELECT name,status,reason FROM repos ORDER BY name").fetchall(),
+                             [("org/a","pending",None), ("org/b","pending",None), ("org/intact","done",None)])
+            self.assertEqual(db.execute("SELECT * FROM shards ORDER BY id").fetchall(), shards)
+        self.assertEqual(self.collect("--reconcile-disk"), 0)
+        self.assertEqual((tree(shared) / "data").read_bytes(), b"valid")
+        self.assertTrue((tree(lost) / "SKILL.md").is_file())
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT repo,source,canonical_tree_sha256 FROM packages ORDER BY source").fetchall(),
+                             before)
+        self.assertEqual(self.hub.calls["/search/code"], requests["/search/code"])
+        self.assertEqual(self.hub.calls[f"/repos/org/intact/zipball/{self.hub.repos[names[2]][0]}"], 1)
+
+    def test_bounded_parallel_fetch_drains_then_resumes_with_one_snapshot(self):
+        names = [f"org/{c}" for c in "abcdefg"]
+        self.config(names, query=True)
+        for name in names:
+            self.hub.repo(name, {"SKILL.md": skill("clone")})
+        a_started, b_committed = threading.Event(), threading.Event()
+        respond = self.hub.respond
+        def delay(path, params):
+            if path.startswith("/repos/org/a/tarball/"):
+                a_started.set()
+                if not b_committed.wait(10):
+                    return 503, {}, {"message": "later repository was not committed while a was in flight"}
+            if path.startswith("/repos/org/b/tarball/") and not a_started.wait(10):
+                return 503, {}, {"message": "downloads did not overlap"}
+            return respond(path, params)
+        self.hub.respond = delay
+        order = []
+        now = [0.0]
+        main_thread = threading.get_ident()
+        save = collector.save_snapshot
+        publish = collector.publish
+        def on_publish(*args, **kwargs):
+            self.assertEqual(threading.get_ident(), main_thread)
+            return publish(*args, **kwargs)
+        def on_commit(db, name, packages, rejected, linked):
+            self.assertEqual(threading.get_ident(), main_thread)
+            for _, _, _, digest in packages:
+                key = digest[7:]
+                self.assertTrue((self.out / "packages" / key[:2] / key / "SKILL.md").is_file())
+            save(db, name, packages, rejected, linked)
+            order.append(name)
+            now[0] = 61
+            if name == "org/b":
+                b_committed.set()
+        with closing(sqlite3.connect(self.db)) as live:
+            self.assertEqual(live.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+            with patch.object(collector, "save_snapshot", on_commit), patch.object(collector, "publish", on_publish), \
+                    patch.object(collector, "monotonic", side_effect=lambda: now[0]):
+                self.assertEqual(self.collect("--workers", "2", "--max-minutes", "1"), 3)
+            wal = Path(str(self.db) + "-wal")
+            self.assertTrue(not wal.exists() or wal.stat().st_size == 0)
+        self.assertLess(order.index("org/b"), order.index("org/a"))
+        self.assertLessEqual(len(order), 4)
+        self.assertEqual(self.hub.calls["/search/code"], 0)
+        self.assertEqual(sorted(p.name for p in self.ckpt.iterdir()), ["latest.sqlite3"])
+        with closing(sqlite3.connect(self.ckpt / "latest.sqlite3")) as backup:
+            self.assertEqual(backup.execute("SELECT name FROM repos WHERE status='done' ORDER BY name").fetchall(),
+                             [(name,) for name in sorted(order)])
+        self.assertEqual(self.collect("--workers", "2"), 0)
+        for name in names:
+            self.assertEqual(self.hub.calls[f"/repos/{name}/tarball/{self.hub.repos[name][0]}"], 1)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT count(*),count(DISTINCT canonical_tree_sha256) FROM packages").fetchone(),
+                             (7, 1))
+        self.assertEqual(len(list((self.out / "packages").glob("*/*/SKILL.md"))), 1)
+        self.assertEqual(sorted(p.name for p in self.ckpt.iterdir()), ["latest.sqlite3"])
+
+    def test_deadline_after_search_keeps_completed_page_and_pending_children(self):
+        self.config(query=True)
+        now = [0.0]
+        def search(query, page):
+            now[0] = 60
+            return results(950 if "size:1..4" in query else 0, page, "org/one")
+        self.hub.search = search
+        self.hub.repo("org/one", {"SKILL.md": skill("one")})
+        with patch.object(collector, "monotonic", side_effect=lambda: now[0]):
+            self.assertEqual(self.collect("--workers", "2", "--max-minutes", "1"), 3)
+        self.assertEqual(self.hub.calls["/search/code"], 1)
+        self.assertEqual(self.hub.calls["/repos/org/one"], 0)
+        self.assertEqual(self.collect("--workers", "2"), 0)
+        self.assertEqual(self.hub.calls["/search/code"], 3)
+        self.assertEqual(self.hub.calls["filename:SKILL.md size:1..4", 1], 1)
+
+    def test_parallel_archive_error_resumes_pin_and_quarantines_wild_tar(self):
+        self.config(["org/official"], query=True)
+        sha = self.hub.repo("org/official", {"SKILL.md": skill("ok")})
+        self.hub.repo("wild/mirror", {f"{i}/SKILL.md": skill("copy") for i in range(3)})
+        self.hub.search = lambda query, page: results(1, page, "wild/mirror")
+        respond = self.hub.respond
+        def interrupted(path, params):
+            if path == f"/repos/org/official/tarball/{sha}":
+                return 503, {}, {"message": "download interrupted"}
+            return respond(path, params)
+        self.hub.respond = interrupted
+        args = ("--workers", "2", "--max-skills-per-wild-repo", "2")
+        self.assertEqual(self.collect(*args), 1)
+        self.assertFalse(list((self.out / "packages").iterdir()))
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT commit_sha,status FROM repos").fetchone(), (sha, "pending"))
+        self.hub.respond = respond
+        self.assertEqual(self.collect(*args), 0)
+        self.assertEqual(self.hub.calls["/repos/org/official/commits/main"], 1)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT repo_full_name,skill_count FROM bulk_mirrors").fetchall(),
+                             [("wild/mirror", 3)])
+            self.assertEqual(db.execute("SELECT repo FROM packages").fetchall(), [("org/official",)])
 
     def test_rejects_oversize_and_links_without_publishing_partial_skills(self):
         self.config(["org/mixed"])

@@ -7,9 +7,9 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-import tempfile
 
-from corpus_layout import tree_path
+from corpus_layout import buckets, tree_path
+from package_store import matches_tree
 
 TIERS = ("tier1_official", "tier2_registry", "tier3_wild_github")
 SCHEMA = """
@@ -81,7 +81,27 @@ def without_fork_qualifier(query, *, flat_checkpoint=False):
     return cleaned.rstrip() if removed else query
 
 
-def initialize(db, manifest, packages, wild_limit):
+def reconcile_db_against_packages_dir(db, packages):
+    disk_trees = set()
+    for bucket in buckets(packages):
+        with os.scandir(bucket) as entries:
+            for entry in entries:
+                key = entry.name
+                if not key.startswith(bucket.name) or not re.fullmatch("[0-9a-f]{64}", key):
+                    continue
+                digest = "sha256:" + key
+                if entry.is_dir(follow_symlinks=False) and matches_tree(Path(entry.path), digest):
+                    disk_trees.add(digest)
+    rows = db.execute("SELECT repo,canonical_tree_sha256 FROM packages")
+    missing = {repo for repo, digest in rows if digest not in disk_trees}
+    with db:
+        db.executemany("DELETE FROM packages WHERE repo=?", ((name,) for name in missing))
+        db.executemany("""UPDATE repos SET status='pending',reason=NULL
+                          WHERE name=? AND status IN ('done','pending')""", ((name,) for name in missing))
+    return len(disk_trees), len(missing)
+
+
+def initialize(db, manifest, packages, wild_limit, *, reconcile_disk=False):
     db.row_factory = sqlite3.Row
     db.executescript(SCHEMA)
     with db:
@@ -123,10 +143,13 @@ def initialize(db, manifest, packages, wild_limit):
         db.execute("""UPDATE shards SET status='pending',page=1,received=0,total=0,incomplete=0,reason=NULL
                       WHERE status='partial' AND reason IN ('incomplete_results','short page')""")
         # A restored SQLite backup may outlive Colab's package directory.
-        for row in db.execute("""SELECT canonical_tree_sha256,min(p.repo) AS repo FROM packages p
-                                 JOIN repos r ON r.name=p.repo WHERE r.status='done' GROUP BY canonical_tree_sha256"""):
-            if not (packages / tree_path(row["canonical_tree_sha256"]) / "SKILL.md").is_file():
-                db.execute("UPDATE repos SET status='pending' WHERE name=?", (row["repo"],))
+        if not reconcile_disk:
+            for row in db.execute("""SELECT canonical_tree_sha256,min(p.repo) AS repo FROM packages p
+                      JOIN repos r ON r.name=p.repo WHERE r.status='done' GROUP BY canonical_tree_sha256"""):
+                if not (packages / tree_path(row["canonical_tree_sha256"]) / "SKILL.md").is_file():
+                    db.execute("UPDATE repos SET status='pending' WHERE name=?", (row["repo"],))
+    if reconcile_disk:
+        return reconcile_db_against_packages_dir(db, packages)
 
 
 def progress(db, amount=1):
@@ -138,31 +161,36 @@ class Checkpoints:
         self.latest = directory / "latest.sqlite3" if directory else None
         self.interval = interval
         self.last = None
+        self.saved_changes = None
         if self.latest:
-            if self.latest.resolve() == live.resolve():
+            self.staging = self.latest.with_name(".latest.sqlite3.tmp")
+            if live.resolve() in (self.latest.resolve(), self.staging.resolve()):
                 raise ValueError("restore latest.sqlite3 to a separate live --state-db")
             directory.mkdir(parents=True, exist_ok=True)
 
     def save(self, db, final=False):
         if self.latest is None:
             return
+        if final and self.saved_changes == db.total_changes and self.latest.is_file():
+            return
         value = int(db.execute("SELECT value FROM meta WHERE key='progress'").fetchone()[0])
         if self.last is None:
             self.last = 0
         if not final and value - self.last < self.interval:
             return
-        fd, tmp = tempfile.mkstemp(dir=self.latest.parent, suffix=".sqlite3")
-        os.close(fd)
+        # Reuse the same staging name after a hard disconnect. Keep the previous backup until replacement.
+        self.staging.unlink(missing_ok=True)
         try:
-            dest = sqlite3.connect(tmp)
+            dest = sqlite3.connect(self.staging)
             try:
                 db.backup(dest)
             finally:
                 dest.close()
-            os.replace(tmp, self.latest)
+            os.replace(self.staging, self.latest)
             self.last = value
+            self.saved_changes = db.total_changes
         finally:
-            Path(tmp).unlink(missing_ok=True)
+            self.staging.unlink(missing_ok=True)
 
 
 def save_snapshot(db, repo, packages, rejected, linked):
