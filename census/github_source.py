@@ -14,11 +14,17 @@ import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import BaseHandler, Request, build_opener
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 REPO = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+\Z")
 RATE_ATTEMPTS = 9
 RATE_HEADERS = ("Retry-After", "X-RateLimit-Remaining", "X-RateLimit-Reset", "X-RateLimit-Resource")
+
+
+def valid_commit(value):
+    """Full non-null Git SHA-1 or SHA-256 object name, never a ref or abbreviation."""
+    return (isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", value) is not None
+            and bool(value.strip("0")))
 
 
 def repository_name(value):
@@ -88,6 +94,7 @@ class GitHub:
         self.now = now
         self.available = {}
         self.cooldown_until = 0.
+        self.waiting_requests = 0
         self.lock = Lock()
         self.opener = build_opener(_WaitForQuota(self._wait))
 
@@ -101,9 +108,22 @@ class GitHub:
         while True:
             with self.lock:
                 delay = max(self.cooldown_until, self.available.get(bucket, 0)) - self.now()
-            if delay <= 0:
-                return
-            self.sleep(delay)
+                if delay <= 0:
+                    return
+                self.waiting_requests += 1
+            try:
+                self.sleep(delay)
+            finally:
+                with self.lock:
+                    self.waiting_requests -= 1
+
+    def quota_status(self):
+        with self.lock:
+            now = self.now()
+            return {"waiting_requests": self.waiting_requests,
+                    "cooldown_seconds": max(0, math.ceil(self.cooldown_until - now)),
+                    "resource_cooldowns": {key or "archive": math.ceil(until - now)
+                                           for key, until in self.available.items() if until > now}}
 
     def _open(self, path, params=None):
         url = self.base + path + ("?" + urlencode(params) if params else "")
@@ -153,8 +173,13 @@ class GitHub:
                     spool.write(chunk)
                     copied += len(chunk)
                 length = response.headers.get("Content-Length")
-                if length is not None and copied != int(length):
+                if length is not None and str(copied) != (length.strip().lstrip("0") or "0"):
                     raise OSError("incomplete repository archive download")
             spool.seek(0)
-            with (tarfile.open(fileobj=spool, mode="r:gz") if tarball else ZipFile(spool)) as archive:
+            try:
+                archive = tarfile.open(fileobj=spool, mode="r:gz") if tarball else ZipFile(spool)
+            except (ValueError, OverflowError, NotImplementedError) as exc:
+                error = tarfile.ReadError if tarball else BadZipFile
+                raise error("invalid repository archive header") from exc
+            with archive:
                 yield archive

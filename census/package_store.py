@@ -33,7 +33,11 @@ class BulkMirror(Exception):
 
 def entries(archive):
     if isinstance(archive, tarfile.TarFile):
-        for info in archive.getmembers():
+        try:
+            headers = archive.getmembers()
+        except (ValueError, OverflowError) as exc:
+            raise InvalidPackage("invalid tar member header") from exc
+        for info in headers:
             yield info.name, info.isdir(), info
     else:
         for info in archive.infolist():
@@ -49,6 +53,10 @@ def members(archive):
     result = {}
     wrapper = None
     for name, directory, info in entries(archive):
+        try:
+            name.encode("utf-8")
+        except UnicodeError as exc:
+            raise InvalidPackage("non-UTF-8 archive member name") from exc
         parts = name.removesuffix("/").split("/")
         if ("\\" in name or "\0" in name or PureWindowsPath(name).drive or
                 any(part in {"", ".", ".."} for part in parts)):
@@ -79,9 +87,16 @@ def member_size(info):
 
 
 def read_member(archive, info, limit):
-    stream = archive.extractfile(info) if isinstance(info, tarfile.TarInfo) else archive.open(info)
-    with stream:
-        return stream.read(limit + 1)
+    try:
+        stream = archive.extractfile(info) if isinstance(info, tarfile.TarInfo) else archive.open(info)
+        with stream:
+            return stream.read(limit + 1)
+    except (NotImplementedError, ValueError, OverflowError) as exc:
+        raise InvalidPackage("invalid member header or unsupported compression") from exc
+    except OSError as exc:
+        if exc.errno is None and str(exc) == "Invalid data stream":  # bz2 ZIP member
+            raise InvalidPackage("invalid compressed member data") from exc
+        raise
 
 
 def tree_digest(records):
@@ -200,7 +215,10 @@ def capture(archive, repo, sha, registry, stage, wild_limit=None):
             if not regular(info) or member_size(info) > MAX_SKILL_BYTES:
                 raise InvalidPackage("invalid registry index")
             for match in LINK.finditer(read_member(archive, info, MAX_SKILL_BYTES).decode("utf-8", "replace")):
-                linked.add(repository_name(match[1].removesuffix(".git")))
+                try:
+                    linked.add(repository_name(match[1].removesuffix(".git")))
+                except ValueError as exc:
+                    raise InvalidPackage("invalid repository link in registry index") from exc
     packages = []
     rejected = []
     published = set()
@@ -217,7 +235,10 @@ def capture(archive, repo, sha, registry, stage, wild_limit=None):
             directory.mkdir()
             for rel, data in payloads:
                 target = directory.joinpath(*rel.parts)
-                target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                except RecursionError as exc:
+                    raise InvalidPackage("archive member directory nesting exceeds the platform limit") from exc
                 target.write_bytes(data)
             published.add(digest)
         packages.append((key, skill_path, files, digest))

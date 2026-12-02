@@ -5,7 +5,7 @@ import re
 
 
 def tree_path(digest):
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise ValueError(f"invalid canonical tree digest {digest!r}")
     key = digest[7:]
     return Path(key[:2], key)

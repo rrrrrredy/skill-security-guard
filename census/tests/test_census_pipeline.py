@@ -5,6 +5,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr, redirect_stdout
 import hashlib
+import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -152,6 +153,145 @@ class Pipeline(unittest.TestCase):
                 "--checkpoint-dir", str(self.ckpt), "--checkpoint-every", "2"]
         with redirect_stdout(io.StringIO()):
             return collector.main([*args, *extra], github=github or GitHub(self.hub.url))
+
+    def test_wild_oid_formats_dirty_metadata_and_corrupt_archives_are_isolated(self):
+        self.config(query=True)
+        names = ["good/sha256", "bad/sha", "bad/object", "bad/meta", "bad/json", "bad/tar", "bad/path", "good/after"]
+        for name in names:
+            self.hub.repo(name, {"SKILL.md": skill("example")})
+        oid = hashlib.sha256(b"git commit").hexdigest()
+        self.hub.repos[names[0]] = (oid, self.hub.repos[names[0]][1])
+        self.hub.repos["bad/path"] = (self.hub.repos["bad/path"][0], snapshot({"../SKILL.md": b"invalid"}))
+        hits = [{"path": "SKILL.md", "repository": {"full_name": name, "private": False}} for name in names]
+        hits.insert(1, {"path": None, "repository": None})
+        self.hub.search = lambda q, page: {"total_count": len(hits), "incomplete_results": False, "items": hits}
+        respond = self.hub.respond
+        def response(path, params):
+            if path == "/repos/bad/sha/commits/main":
+                return 200, {}, {"sha": "bad/ref"}
+            if path == "/repos/bad/object/commits/main":
+                return 200, {}, {"sha": None}
+            if path == "/repos/bad/meta":
+                return 200, {}, {"private": False, "full_name": "bad/meta", "fork": "false"}
+            if path == "/repos/bad/json":
+                return 200, {}, b"\xff"
+            if path.startswith("/repos/bad/tar/tarball/"):
+                return 200, {}, b"corrupt archive"
+            return respond(path, params)
+        self.hub.respond = response
+        self.assertEqual(self.collect("--workers", "4"), 0)
+        with closing(sqlite3.connect(self.ckpt/"latest.sqlite3")) as db:
+            rows = dict(db.execute("SELECT name,status FROM repos"))
+            self.assertEqual([rows[n] for n in names], ["done"] + ["rejected"] * 6 + ["done"])
+            self.assertEqual(db.execute("SELECT commit_sha FROM repos WHERE name=?", (names[0],)).fetchone(), (oid,))
+            reasons = dict(db.execute("SELECT repo,reason FROM rejections WHERE skill_path=''"))
+            for name in names[1:-1]:
+                self.assertTrue(reasons[name], name)
+            self.assertIn("invalid_pinned_commit", reasons["bad/sha"])
+            self.assertIn("invalid_archive", reasons["bad/tar"])
+            self.assertEqual(db.execute("SELECT count(*) FROM rejections WHERE reason LIKE 'invalid_search_item:%'").fetchone(), (1,))
+        before = self.hub.calls.copy()
+        self.assertEqual(self.collect("--workers", "4"), 0)
+        self.assertEqual(before, self.hub.calls)
+
+    def test_restore_tier_only_row_pinned_sha256_and_dirty_partial_records(self):
+        self.config(query=True)
+        self.assertEqual(self.collect(), 0)
+        name, pinned = "DavidObando/Hyperplane", hashlib.sha256(b"snapshot").hexdigest()
+        self.hub.repo(name, {"SKILL.md": skill("recovered")})
+        self.hub.repos[name] = (pinned, self.hub.repos[name][1])
+        self.hub.repo("old/pinned", {"SKILL.md": skill("same-commit")})
+        self.hub.repos["old/pinned"] = (pinned, self.hub.repos["old/pinned"][1])
+        with closing(sqlite3.connect(self.db)) as db, db:
+            for n in [name, "old/pinned", "old/dirty", "old/done"]:
+                db.execute("INSERT INTO repo_tiers VALUES(?,?)", (n, collector.TIERS[2]))
+            db.executemany("INSERT INTO repos(name,commit_sha,is_fork,status) VALUES(?,?,0,?)", [
+                ("old/pinned", pinned, "pending"), ("old/dirty", "../main", "pending"), ("old/done", "0"*40, "done")])
+        searches = self.hub.calls["/search/code"]
+        self.assertEqual(self.collect("--workers", "4", "--reconcile-disk"), 0)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(dict(db.execute("SELECT name,status FROM repos")),
+                             {name:"done", "old/pinned":"done", "old/dirty":"rejected", "old/done":"rejected"})
+            reasons = db.execute("SELECT repo,skill_path,reason FROM rejections ORDER BY repo").fetchall()
+            self.assertEqual([r[:2] for r in reasons], [("old/dirty",""), ("old/done","")])
+            self.assertTrue(all("checkpoint" in r[2] and "invalid_pinned_commit" in r[2] for r in reasons))
+            progress = db.execute("SELECT value FROM meta WHERE key='progress'").fetchone()
+        self.assertEqual(self.hub.calls["/repos/old/pinned/commits/main"], 0)
+        self.assertEqual(self.hub.calls[f"/repos/old/pinned/tarball/{pinned}"], 1)
+        self.assertEqual(self.hub.calls["/search/code"], searches)
+        self.assertFalse(any("/repos/old/dirty" in str(path) for path in self.hub.calls))
+        before = self.hub.calls.copy()
+        self.assertEqual(self.collect("--workers", "4"), 0)
+        self.assertEqual(before, self.hub.calls)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT value FROM meta WHERE key='progress'").fetchone(), progress)
+
+    def test_heartbeat_distinguishes_reconciliation_and_quota_wait_with_same_progress(self):
+        self.config(["org/base", "org/later"], query=True)
+        self.hub.repo("org/base", {"SKILL.md": skill("base")})
+        self.hub.repo("org/later", {"SKILL.md": skill("later")})
+        self.assertEqual(self.collect(), 0)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE repos SET status='pending' WHERE name='org/later'")
+            db.execute("UPDATE meta SET value='2400132' WHERE key='progress'")
+        events, disk_seen, wait_seen = [], threading.Event(), threading.Event()
+        class Events(io.StringIO):
+            def write(self, line):
+                if line.startswith("census-heartbeat "):
+                    event = json.loads(line.split(" ", 1)[1])
+                    events.append(event)
+                    if event["phase"] == "reconcile_disk":
+                        disk_seen.set()
+                    if event["waiting_requests"] > 0 and event["cooldown_seconds"] > 0:
+                        wait_seen.set()
+                return super().write(line)
+        import collection_state
+        matches = collection_state.matches_tree
+        def slow_tree(*args):
+            self.assertTrue(disk_seen.wait(5))
+            return matches(*args)
+        now = [1000.]
+        def sleep(delay):
+            self.assertTrue(wait_seen.wait(5))
+            now[0] += delay
+        client = GitHub(self.hub.url, sleep=sleep, now=lambda: now[0])
+        self.hub.faults = [(429, {"Retry-After": "3"}, {"message": "throttled"})]
+        with patch.object(collection_state, "matches_tree", slow_tree), redirect_stderr(Events()):
+            self.assertEqual(self.collect("--workers","4","--reconcile-disk","--heartbeat-seconds","0.05", github=client), 0)
+        self.assertTrue(any(e["phase"]=="reconcile_disk" and e["progress"]==2400132 for e in events))
+        self.assertTrue(any(e["waiting_requests"] and e["progress"]==2400132 for e in events))
+        self.assertEqual((events[-1]["repos_finished"],events[-1]["repos_known"],events[-1]["run_repos"]), (2,2,1))
+        self.assertEqual((events[-1]["shards_processed"],events[-1]["shards_known"]), (1,1))
+
+    def test_local_disk_failure_keeps_repository_pending(self):
+        self.config(["org/ok"])
+        self.hub.repo("org/ok", {"SKILL.md": skill("valid")})
+        with patch.object(collector, "publish", side_effect=OSError(errno.ENOSPC,"disk full")):
+            self.assertEqual(self.collect("--workers", "2"), 1)
+        with closing(sqlite3.connect(self.ckpt/"latest.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT status FROM repos").fetchone(), ("pending",))
+            self.assertEqual(db.execute("SELECT count(*) FROM rejections").fetchone(), (0,))
+
+    def test_rejected_checkpoint_owner_preserves_physical_tree_and_audit_boundary(self):
+        self.config(["org/ok","org/old"])
+        for name in ("org/ok","org/old"):
+            self.hub.repo(name, {"SKILL.md": skill(name.split("/")[1])})
+        self.assertEqual(self.collect(), 0)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE repos SET commit_sha='broken' WHERE name='org/old'")
+        self.assertEqual(self.collect(), 0)
+        scans, audit = self.root/"scan.jsonl", self.root/"audit"
+        subprocess.run([sys.executable, str(ROOT/"census/scan_sharded_corpus.py"), "--packages-dir",
+                        str(self.out/"packages"), "--output", str(scans)], check=True, capture_output=True)
+        queue = [sys.executable, str(ROOT/"census/build_audit_queue.py"), "--scan-jsonl", str(scans),
+                 "--state-db", str(self.db), "--output-dir", str(audit)]
+        summary = json.loads(subprocess.check_output(queue, text=True))
+        self.assertEqual((len(scans.read_bytes().splitlines()), summary["unique_trees"], summary["rejected_only_trees"]),
+                         (2,1,1))
+        self.assertEqual(json.loads((audit/"lineage_map.jsonl").read_bytes())["origins"][0]["repo_full_name"], "org/ok")
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("DELETE FROM packages WHERE repo='org/old'")
+        self.assertIn("no eligible collector provenance", subprocess.run(queue, capture_output=True, text=True).stderr)
 
     def test_rate_limits_wait_for_primary_secondary_and_proactive_exhaustion(self):
         now = [1000.0]

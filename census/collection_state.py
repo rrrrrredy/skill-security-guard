@@ -9,6 +9,7 @@ import re
 import sqlite3
 
 from corpus_layout import buckets, tree_path
+from github_source import valid_commit
 from package_store import matches_tree
 
 TIERS = ("tier1_official", "tier2_registry", "tier3_wild_github")
@@ -60,6 +61,8 @@ def add_repo(db, name, tier):
 def canonicalize(db, old, new):
     if old.casefold() == new.casefold():
         return
+    db.execute("DELETE FROM aliases WHERE alias=?", (new,))
+    db.execute("UPDATE aliases SET name=? WHERE name=?", (new, old))
     for row in db.execute("SELECT tier FROM repo_tiers WHERE repo=?", (old,)).fetchall():
         add_repo(db, new, row[0])
     db.execute("INSERT OR REPLACE INTO aliases VALUES(?,?)", (old, new))
@@ -81,9 +84,13 @@ def without_fork_qualifier(query, *, flat_checkpoint=False):
     return cleaned.rstrip() if removed else query
 
 
-def reconcile_db_against_packages_dir(db, packages):
+def reconcile_db_against_packages_dir(db, packages, activity=None):
     disk_trees = set()
-    for bucket in buckets(packages):
+    ordered = buckets(packages)
+    if activity:
+        activity.phase = "reconcile_disk"
+        activity.buckets_total = len(ordered)
+    for bucket in ordered:
         with os.scandir(bucket) as entries:
             for entry in entries:
                 key = entry.name
@@ -92,6 +99,12 @@ def reconcile_db_against_packages_dir(db, packages):
                 digest = "sha256:" + key
                 if entry.is_dir(follow_symlinks=False) and matches_tree(Path(entry.path), digest):
                     disk_trees.add(digest)
+                if activity:
+                    activity.trees_checked += 1
+        if activity:
+            activity.buckets_checked += 1
+    if activity:
+        activity.phase = "reconcile_owners"
     rows = db.execute("SELECT repo,canonical_tree_sha256 FROM packages")
     missing = {repo for repo, digest in rows if digest not in disk_trees}
     with db:
@@ -101,7 +114,35 @@ def reconcile_db_against_packages_dir(db, packages):
     return len(disk_trees), len(missing)
 
 
-def initialize(db, manifest, packages, wild_limit, *, reconcile_disk=False):
+def record_repo_failure(db, name, status, reason):
+    """One ledger entry per whole repository. A root skill uses '.', never the empty path."""
+    db.execute("UPDATE repos SET status=?,reason=? WHERE name=?", (status, reason, name))
+    db.execute("INSERT OR REPLACE INTO rejections VALUES(?,'',?)", (name, reason))
+    progress(db)
+
+
+def repair_repo_rows(db, activity):
+    missing = db.execute("""SELECT t.repo,t.tier FROM repo_tiers t LEFT JOIN repos r ON r.name=t.repo
+                            WHERE r.name IS NULL""").fetchall()
+    for name, tier in missing:
+        add_repo(db, name, tier)
+        alias = db.execute("SELECT name FROM aliases WHERE alias=?", (name,)).fetchone()
+        if alias and alias[0].casefold() != name.casefold():
+            db.execute("DELETE FROM repo_tiers WHERE repo=? AND tier=?", (name, tier))
+        elif db.execute("SELECT 1 FROM packages WHERE repo=? LIMIT 1", (name,)).fetchone():
+            if db.execute("SELECT status FROM repos WHERE name=?", (name,)).fetchone()[0] == "pending":
+                record_repo_failure(db, name, "rejected", "invalid_pinned_commit: checkpoint lost the owner of recorded occurrences")
+                if activity:
+                    activity.run_repos += 1
+    db.create_function("valid_git_oid", 1, valid_commit)
+    invalid = db.execute("SELECT name FROM repos WHERE status='done' AND NOT valid_git_oid(commit_sha)").fetchall()
+    for name, in invalid:
+        record_repo_failure(db, name, "rejected", "invalid_pinned_commit: checkpoint contains no valid Git object ID")
+        if activity:
+            activity.run_repos += 1
+
+
+def initialize(db, manifest, packages, wild_limit, *, reconcile_disk=False, activity=None):
     db.row_factory = sqlite3.Row
     db.executescript(SCHEMA)
     with db:
@@ -134,6 +175,7 @@ def initialize(db, manifest, packages, wild_limit, *, reconcile_disk=False):
             ("manifest_sha256", current), ("package_layout", "sha256-256"),
             ("max_skills_per_wild_repo", str(wild_limit))])
         db.execute("INSERT OR IGNORE INTO meta VALUES('progress', '0')")
+        repair_repo_rows(db, activity)
         for name in manifest[TIERS[0]]:
             add_repo(db, name, TIERS[0])
         for entry in manifest[TIERS[1]]:
@@ -144,12 +186,22 @@ def initialize(db, manifest, packages, wild_limit, *, reconcile_disk=False):
                       WHERE status='partial' AND reason IN ('incomplete_results','short page')""")
         # A restored SQLite backup may outlive Colab's package directory.
         if not reconcile_disk:
+            if activity:
+                activity.phase = "verify_presence"
             for row in db.execute("""SELECT canonical_tree_sha256,min(p.repo) AS repo FROM packages p
                       JOIN repos r ON r.name=p.repo WHERE r.status='done' GROUP BY canonical_tree_sha256"""):
-                if not (packages / tree_path(row["canonical_tree_sha256"]) / "SKILL.md").is_file():
+                try:
+                    path = tree_path(row["canonical_tree_sha256"])
+                except ValueError:
+                    db.execute("""UPDATE repos SET status='pending' WHERE status='done' AND name IN
+                                  (SELECT repo FROM packages WHERE canonical_tree_sha256=?)""", (row["canonical_tree_sha256"],))
+                    continue
+                if not (packages / path / "SKILL.md").is_file():
                     db.execute("UPDATE repos SET status='pending' WHERE name=?", (row["repo"],))
+                if activity:
+                    activity.trees_checked += 1
     if reconcile_disk:
-        return reconcile_db_against_packages_dir(db, packages)
+        return reconcile_db_against_packages_dir(db, packages, activity)
 
 
 def progress(db, amount=1):
@@ -157,7 +209,8 @@ def progress(db, amount=1):
 
 
 class Checkpoints:
-    def __init__(self, directory, interval, live):
+    def __init__(self, directory, interval, live, activity=None):
+        self.activity = activity
         self.latest = directory / "latest.sqlite3" if directory else None
         self.interval = interval
         self.last = None
@@ -178,6 +231,8 @@ class Checkpoints:
             self.last = 0
         if not final and value - self.last < self.interval:
             return
+        if self.activity:
+            self.activity.phase = "checkpoint"
         # Reuse the same staging name after a hard disconnect. Keep the previous backup until replacement.
         self.staging.unlink(missing_ok=True)
         try:
@@ -197,6 +252,8 @@ def save_snapshot(db, repo, packages, rejected, linked):
     with db:
         for name in sorted(linked):
             add_repo(db, name, TIERS[1])
+        db.execute("DELETE FROM packages WHERE repo=?", (repo,))
+        db.execute("DELETE FROM rejections WHERE repo=?", (repo,))
         for key, path, files, digest in packages:
             db.execute("INSERT OR REPLACE INTO packages VALUES(?,?,?,?,?)",
                        (key, repo, path, json.dumps(files, ensure_ascii=False), digest))

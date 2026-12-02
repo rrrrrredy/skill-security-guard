@@ -72,6 +72,13 @@ def record_origins(state, scratch, digest):
         if best is None or candidate < best:
             best = candidate
     if best is None:
+        owners, quarantined = state.execute("""SELECT count(*),count(j.repo) FROM packages p
+            LEFT JOIN repos r ON r.name=p.repo AND r.status IN ('rejected','unavailable')
+            LEFT JOIN rejections j ON j.repo=r.name AND j.skill_path=''
+            WHERE p.canonical_tree_sha256=?""", (digest,)).fetchone()
+        if owners and owners == quarantined:
+            scratch.execute("INSERT OR IGNORE INTO rejected_only VALUES(?)", (digest,))
+            return None
         raise ValueError(f"no eligible collector provenance for {digest}")
     return best
 
@@ -97,6 +104,7 @@ def ingest(scan, state, scratch, malformed, seed):
             rank TEXT NOT NULL, sample_key TEXT NOT NULL, source TEXT NOT NULL, report TEXT NOT NULL);
         CREATE INDEX sampling ON trees(rating,tier,sample_key,digest);
         CREATE TABLE failed (digest TEXT PRIMARY KEY);
+        CREATE TABLE rejected_only (digest TEXT PRIMARY KEY);
     """)
     errors = Counter()
     with scan.open(encoding="utf-8") as stream, scratch:
@@ -122,7 +130,10 @@ def ingest(scan, state, scratch, malformed, seed):
             rank = f"{'FDCBA'.index(row['rating'])}:{source}:{hashlib.sha256(report.encode()).hexdigest()}"
             existing = scratch.execute("SELECT rank FROM trees WHERE digest=?", (digest,)).fetchone()
             if existing is None:
-                tier, representative = record_origins(state, scratch, digest)
+                origin = record_origins(state, scratch, digest)
+                if origin is None:
+                    continue
+                tier, representative = origin
                 sort_key = hashlib.sha256(f"{seed}\0{digest}".encode()).hexdigest()
                 scratch.execute("INSERT INTO trees VALUES(?,?,?,?,?,?,?)",
                                 (digest, tier, row["rating"], rank, sort_key, representative, report))
@@ -236,7 +247,12 @@ def write_queues(state, scratch, output, full, budget):
                 [files] = state.execute("SELECT files FROM packages WHERE source=?", (tree["source"],)).fetchone()
                 queue.write(dossier(tree, json.loads(origin), json.loads(files), selection))
                 selected[selection] += 1
+    grades = Counter()
+    for (grade, _), count in counts.items():
+        grades[grade] += count
     return {"unique_trees": sum(counts.values()), "full": selected["full"], "sampled": selected["sample"],
+            "rating_distribution": dict(sorted(grades.items())),
+            "rejected_only_trees": scratch.execute("SELECT count(*) FROM rejected_only").fetchone()[0],
             "sample_by_stratum": {f"{grade}/{TIERS[tier]}": n for (grade, tier), n in sorted(sample.items())}}
 
 
