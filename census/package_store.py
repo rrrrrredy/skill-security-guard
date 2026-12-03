@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 import errno
 import hashlib
 import os
@@ -23,6 +24,13 @@ LINK = re.compile(r"\]\(\s*<?https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9._-]+)
 
 class InvalidPackage(ValueError):
     """An unsafe, oversized or nonportable archive member."""
+
+
+@dataclass(frozen=True)
+class GitBlob:
+    oid: str
+    size: int
+    mode: str
 
 
 class BulkMirror(Exception):
@@ -49,18 +57,23 @@ def wild_skill_count(archive):
                 name.endswith("/SKILL.md") and not EXCLUDED.intersection(name.split("/")[1:-1])})
 
 
+def safe_parts(name):
+    try:
+        name.encode("utf-8")
+    except UnicodeError as exc:
+        raise InvalidPackage("non-UTF-8 member name") from exc
+    parts = name.split("/")
+    if ("\\" in name or "\0" in name or PureWindowsPath(name).drive or
+            any(part in {"", ".", ".."} for part in parts)):
+        raise InvalidPackage("unsafe repository archive path")
+    return parts
+
+
 def members(archive):
     result = {}
     wrapper = None
     for name, directory, info in entries(archive):
-        try:
-            name.encode("utf-8")
-        except UnicodeError as exc:
-            raise InvalidPackage("non-UTF-8 archive member name") from exc
-        parts = name.removesuffix("/").split("/")
-        if ("\\" in name or "\0" in name or PureWindowsPath(name).drive or
-                any(part in {"", ".", ".."} for part in parts)):
-            raise InvalidPackage("unsafe repository archive path")
+        parts = safe_parts(name.removesuffix("/"))
         if wrapper is None:
             wrapper = parts[0]
         if parts[0] != wrapper or (len(parts) == 1 and not directory):
@@ -77,13 +90,15 @@ def members(archive):
 
 
 def regular(info):
+    if isinstance(info, GitBlob):
+        return info.mode in {"100644", "100755"}
     if isinstance(info, tarfile.TarInfo):
         return info.isreg()
     return not (info.flag_bits & 1) and stat.S_IFMT(info.external_attr >> 16) in (0, stat.S_IFREG)
 
 
 def member_size(info):
-    return info.size if isinstance(info, tarfile.TarInfo) else info.file_size
+    return info.size if isinstance(info, (tarfile.TarInfo, GitBlob)) else info.file_size
 
 
 def read_member(archive, info, limit):
@@ -107,7 +122,7 @@ def tree_digest(records):
     return "sha256:" + tree.hexdigest()
 
 
-def inventory(archive, files):
+def inventory(read, files):
     if sum(member_size(info) for _, info in files) > MAX_SKILL_BYTES:
         raise InvalidPackage("skill exceeds 10 MiB")
     seen = {}
@@ -128,7 +143,7 @@ def inventory(archive, files):
             kind = "file" if len(parents) == len(rel.parts) else "directory"
             if seen.setdefault(identity, (spelling, kind)) != (spelling, kind):
                 raise InvalidPackage("case, Unicode or file/directory path collision")
-        data = read_member(archive, info, MAX_SKILL_BYTES - total)
+        data = read(info, MAX_SKILL_BYTES - total)
         size = len(data)
         total += size
         if total > MAX_SKILL_BYTES:
@@ -200,8 +215,14 @@ def capture(archive, repo, sha, registry, stage, wild_limit=None):
         count = wild_skill_count(archive)
         if count > wild_limit:
             raise BulkMirror(count)
-    by_path = members(archive)
+    return capture_members(members(archive), lambda info, limit: read_member(archive, info, limit),
+                           repo, sha, registry, stage)
+
+
+def capture_members(by_path, read, repo, sha, registry, stage, wild_limit=None):
     roots = {path.parent for path in by_path if path.name == "SKILL.md"}
+    if wild_limit is not None and len(roots) > wild_limit:
+        raise BulkMirror(len(roots))
     grouped = defaultdict(list)
     linked = set()
     indexes = set(registry.get("indexes", []))
@@ -214,7 +235,7 @@ def capture(archive, repo, sha, registry, stage, wild_limit=None):
                                           and path.name != "SKILL.md"):
             if not regular(info) or member_size(info) > MAX_SKILL_BYTES:
                 raise InvalidPackage("invalid registry index")
-            for match in LINK.finditer(read_member(archive, info, MAX_SKILL_BYTES).decode("utf-8", "replace")):
+            for match in LINK.finditer(read(info, MAX_SKILL_BYTES).decode("utf-8", "replace")):
                 try:
                     linked.add(repository_name(match[1].removesuffix(".git")))
                 except ValueError as exc:
@@ -226,7 +247,7 @@ def capture(archive, repo, sha, registry, stage, wild_limit=None):
         skill_path = root.as_posix()
         key = hashlib.sha256(f"{repo.casefold()}\0{sha}\0{skill_path}".encode()).hexdigest()
         try:
-            files, digest, payloads = inventory(archive, grouped[root])
+            files, digest, payloads = inventory(read, grouped[root])
         except InvalidPackage as exc:
             rejected.append((skill_path, str(exc)))
             continue

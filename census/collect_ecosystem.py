@@ -30,7 +30,8 @@ from collection_activity import CollectionActivity
 from collection_state import (TIERS, Checkpoints, add_repo, add_shard, canonicalize, initialize,
                               progress, record_repo_failure, save_snapshot, without_fork_qualifier)
 from corpus_layout import buckets, tree_path
-from github_source import GitHub, GitHubHTTPError, repository_name, valid_commit
+from github_source import MAX_ARCHIVE_BYTES, ArchiveLimit, GitHub, GitHubHTTPError, TransferInterrupted, repository_name, valid_commit
+from git_snapshot import GitSnapshotError, capture_git
 from package_store import BulkMirror, InvalidPackage, capture, publish
 
 DEFAULT_MANIFEST = Path(__file__).with_name("sources_manifest.json")
@@ -154,8 +155,11 @@ def prepare_repo(db, github, row, wild_limit):
             db.execute("UPDATE repos SET commit_sha=? WHERE name=?", (sha, name))
     trusted = is_trusted(db, name)
     fork = row["is_fork"]
+    large_wild_repo = False
     if sha is None or fork not in (0, 1):
         meta = repo_object(github, "/repos/" + name, "invalid_metadata")
+        size_kib = meta.get("size")
+        large_wild_repo = not trusted and type(size_kib) is int and size_kib >= MAX_ARCHIVE_BYTES // 1024
         if type(meta.get("private")) is not bool:
             raise RepositoryDataError("invalid_metadata: missing boolean private flag")
         if meta.get("private") is not False or meta.get("visibility", "public") != "public":
@@ -206,7 +210,7 @@ def prepare_repo(db, github, row, wild_limit):
         raise RepositoryDataError("invalid_metadata: invalid checkpoint skill count")
     if not trusted and row["skill_count"] is not None and row["skill_count"] > wild_limit:
         raise BulkMirror(row["skill_count"])
-    return name, sha, None if trusted else wild_limit
+    return name, sha, None if trusted else wild_limit, large_wild_repo
 
 
 def repo_failure(db, name, exc):
@@ -236,10 +240,24 @@ def repo_failure(db, name, exc):
 
 
 def fetch_and_stage(github, pin, registry, stage, tarball):
-    name, sha, limit = pin
+    name, sha, limit, large_wild_repo = pin
     try:
-        with github.archive(name, sha, stage, tarball=tarball) as archive:
-            return capture(archive, name, sha, registry, stage, limit)
+        if large_wild_repo:
+            trigger = "repository size at or above archive limit"
+        else:
+            try:
+                with github.archive(name, sha, stage, tarball=tarball) as archive:
+                    return capture(archive, name, sha, registry, stage, limit)
+            except (TransferInterrupted, ArchiveLimit) as exc:
+                trigger = str(exc)
+            except HTTPError as exc:
+                if exc.code not in (408, 504):
+                    raise
+                trigger = str(exc)
+        try:
+            return capture_git(github, name, sha, registry, stage, limit)
+        except GitSnapshotError as exc:
+            raise RepositoryDataError(f"archive_recovery_failed: pin={sha}; archive={trigger}; {exc}") from exc
     except (tarfile.TarError, BadZipFile, gzip.BadGzipFile, zlib.error, lzma.LZMAError, EOFError, UnicodeError) as exc:
         raise InvalidPackage(f"unreadable repository archive ({type(exc).__name__})") from exc
     except OSError as exc:
@@ -251,7 +269,7 @@ def fetch_and_stage(github, pin, registry, stage, tarball):
 def commit_staged(db, name, future, stage, output, repair):
     try:
         packages, rejected, linked = future.result()
-    except (HTTPError, BulkMirror, InvalidPackage) as exc:
+    except (HTTPError, BulkMirror, InvalidPackage, RepositoryDataError) as exc:
         repo_failure(db, name, exc)
         return
     for digest in dict.fromkeys(p[3] for p in packages):

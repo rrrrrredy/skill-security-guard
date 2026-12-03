@@ -65,7 +65,8 @@ class MockHub:
                 handler.send_response(status)
                 for key, value in headers.items():
                     handler.send_header(key, str(value))
-                handler.send_header("Content-Length", str(len(data)))
+                if "Content-Length" not in headers:
+                    handler.send_header("Content-Length", str(len(data)))
                 handler.end_headers()
                 handler.wfile.write(data)
 
@@ -127,7 +128,7 @@ def results(total, page, repo):
                       for i in range((page - 1) * 100, min(total, page * 100))]}
 
 
-class Pipeline(unittest.TestCase):
+class CensusFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -154,6 +155,8 @@ class Pipeline(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             return collector.main([*args, *extra], github=github or GitHub(self.hub.url))
 
+
+class Pipeline(CensusFixture):
     def test_wild_oid_formats_dirty_metadata_and_corrupt_archives_are_isolated(self):
         self.config(query=True)
         names = ["good/sha256", "bad/sha", "bad/object", "bad/meta", "bad/json", "bad/tar", "bad/path", "good/after"]
