@@ -10,6 +10,13 @@ Static security scanner for agent skill packages.
 
 It can be used as an OpenClaw skill, as a DeepSeek Harness community Bundle, or as a standalone scanner for local skill packages.
 
+## 2026 Census Paper and Dataset
+
+The census analyzes 916,018 unique agent skill trees using static analysis and a stratified audit.
+
+- [Paper and reproducibility archive (Zenodo)](https://doi.org/10.5281/zenodo.24970043)
+- [Public audit tables and sampling weights (Hugging Face)](https://huggingface.co/datasets/RedinGhost/agent-skill-security-census-2026)
+
 ## What It Scans
 
 - Prompt-injection and instruction-override patterns

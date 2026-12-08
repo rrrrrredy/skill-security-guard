@@ -1,5 +1,8 @@
 # Collecting a skill corpus for the v5.3.0 scanner
 
+The published census covers 916,018 unique trees and 1,623,629 valid occurrences in the frozen collection. The archive includes the paper, checksum manifests and statistics. The dataset provides categorical audit ledgers, strata and sampling weights.
+[Paper and reproducibility archive (Zenodo)](https://doi.org/10.5281/zenodo.24970043) · [Public audit tables (Hugging Face)](https://huggingface.co/datasets/RedinGhost/agent-skill-security-census-2026).
+
 The scanner baseline is Git tag `v5.3.0`, commit `5a93240f3850d912582b0fd2d65603c3a7c0120f`. Use the checkout containing these census commands. The collector uses the Python standard library. The queue builder uses `jsonschema` from `census/requirements.txt` to validate every input row against the shipped v2 schema.
 
 ```bash
