@@ -43,7 +43,7 @@ A direct high finding sets the score to zero. Confirmed medium findings cost 30 
 
 A score of 100 is A, 85–99 is B, 70–84 is C, 50–69 is D, and 0–49 is F. Two occurrences of one pattern share its cap. Independent confirmed medium findings can drive the score below 50.
 
-The chain rule reports co-occurrence and carries `probable` confidence. It groups Python calls by file and lexical scope, and shell operations by script. Examples, tests and references cannot complete a production chain. An isolated outbound call earns an advisory. Ignoring one component hides that finding; a reviewer can separately ignore the chain ID. Static co-occurrence does not establish runtime data flow.
+The chain rule reports co-occurrence and carries `probable` confidence. It groups Python calls by file and lexical scope, and shell operations by script. Examples, tests and references cannot complete a production chain. An isolated outbound call earns an advisory. Ignoring one component hides that finding. The chain ID has its own ignore option. Establish runtime data flow with separate evidence.
 
 The Python pass resolves common module, function and assignment aliases and recognizes literal path operations. Comments and docstrings do not produce call findings. A parse diagnostic records files that could not be analyzed. Unicode checks inspect the source characters themselves.
 

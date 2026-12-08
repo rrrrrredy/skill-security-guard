@@ -16,13 +16,13 @@ description: Scan agent skill packages for static security risks. Use for skill 
 
 ### When not to use
 
-- 不用于运行时监控、沙箱执行、漏洞利用验证或替代人工法律/合规判断。
+- 运行时监控、沙箱执行、漏洞利用验证和法律或合规判断需要各自的证据。
 - 不用于审计普通应用仓库，除非任务目标明确是其中的 skill 包。
 
 ### Required inputs
 
 - 扫描目标路径、zip、URL、stdin 或 `--text` 内容。
-- 可选：本次人工确认可忽略的规则 ID。
+- 可选：本次经上下文审计确认可忽略的规则 ID。
 
 ### Output
 
@@ -42,7 +42,7 @@ description: Scan agent skill packages for static security risks. Use for skill 
 | scan skill / review skill | 审计单个 Skill 文件或目录 |
 | 批量检查 / 检查 zip | 安全解压后逐个扫描 `SKILL.md` |
 | 这个风险已知，可忽略 | 用 `--ignore RULE_ID` 对本次扫描忽略该规则 |
-| 修复 / 帮我改 | 只对可安全自动化的问题给出改法；高危项要求人工确认 |
+| 修复 / 帮我改 | 为可安全自动化的问题给出改法。高危项以独立审计确认风险边界。 |
 
 ## 执行方式
 
@@ -91,7 +91,7 @@ JSON 报告使用 `skill-security-scan.v1`。将它交给 Impact Ledger 等外�
 | --- | --- |
 | A | 未发现风险 |
 | B | 只有轻量或 advisory 级问题 |
-| C | 有中风险，需要修复或人工确认 |
+| C | 有中风险，需要修复或结合上下文独立裁定 |
 | D | 多个确定中风险或明显降级 |
 | F | 命中直接高危规则，禁止直接安装 |
 
@@ -99,17 +99,17 @@ JSON 报告使用 `skill-security-scan.v1`。将它交给 Impact Ledger 等外�
 
 ## 白名单
 
-本项目不持久化白名单。对已人工确认的风险，可在本次运行中使用：
+忽略项仅在本次运行生效。对已结合上下文确认可忽略的规则，使用以下命令。
 
 ```bash
 python scripts/scan.py <path> --ignore RULE_ID
 ```
 
-所有忽略项都应在人工 review 记录中说明原因。
+在审计记录中说明每项忽略的原因。
 
 ## 自动修复边界
 
-扫描器会标记可安全自动化的修复建议，例如移除非标准 frontmatter 字段或收窄过宽 description。它不会自动重写文件；真正修改前需要人工确认。
+扫描器会标记可安全自动化的修复建议，例如移除非标准 frontmatter 字段或收窄过宽 description。修改文件时以用户授权为准。
 
 不自动修复：
 

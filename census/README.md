@@ -89,3 +89,50 @@ python -m unittest discover -s census/tests -p "test_*.py" -v
 ```
 
 The loopback service supplies GitHub metadata, pages and repository archives. The tests exercise all 256 bucket prefixes, identical trees across skill paths and tiers, the 500/501 boundary, and restoration of a flat-corpus checkpoint. The end-to-end test runs the sharded scan driver with the real `scripts/scan.py`, mixes valid trees and a corrupt archive, and checks the queue and provenance totals.
+
+## Frozen Stage 1 and Stage 2 reproduction
+
+The entry points in `census/repro/` retain collector commit `d6f49dd06ee719c5b327df6894d7928110241232`, scanner v5.3.0, and frozen progress 2770342. Run the Python module commands from the repository root. Study files are supplied separately by the data custodian.
+
+| Entry point | Inputs and outputs |
+| --- | --- |
+| `python -m census.repro.stage1_colab` | Colab launcher for the pinned collector. Reads the private repository using the Colab `GITHUB_TOKEN` Secret and uses the verified checkpoint workspace. Optional `--project-dir` and `--local-root` set the paths. |
+| `python -m census.repro.stage1_freeze` | Colab freeze and physical tree reconciliation. Optional `--project-dir`, `--local-root`, `--progress` and `--move-archive` select the input and archive handling. Uses the pinned scanner and queue builder. |
+| `python -m census.repro.stage2_sampling --frozen-dir FROZEN --output-dir DEST` | Rebuilds the 7,500-unit, 95-stratum sample and the nested 120-unit pilot using seed `20261208` and the original sealed Stage 1 outputs. The 89 C/D/F strata use level, source Tier and signal signature. Six A/B strata retain the Stage 1 probability sample. |
+| `python -m census.repro.stage2_audit --stage2-dir STAGE2` | Runs the calibrated v4 audit using `DEEPSEEK_API_KEY` if work is pending. Starting an audit with pending requests can incur charges. The legacy ledgers and calibration records support idempotent replay and request identity validation. |
+| `python -m census.repro.stage2_close --stage2-dir STAGE2 --fallback-adjudication ACCEPTED.jsonl --output-dir DEST` | Reuses the validator and summary logic offline. Requires a valid result or an Offline Fallback Adjudication for every sample. Writes the results and manifest to a separate directory and reads the source ledgers in place. |
+| `python -m census.repro.statistics --sample SAMPLE.jsonl --results RESULTS.jsonl --selection-manifest PLAN.json` | Prints HT estimates with FPC, pending-label sensitivity bounds, and Hájek ratios with paired Taylor-linearized residuals on complete data. |
+
+Stage 1 queue sampling uses seed `20261124`. `selection_manifest.json` locks the source and sample sizes and SHA-256 hashes and records `N_h`, `n_h`, occurrence denominators and Tier for each stratum. `stage2_frozen_manifest.json` records completion and offline fallback counts, unknown token reservations, each artifact and wave checksum, and the canonical execution-contract bytes. The calibrated request and full replay contract SHA-256 values are `1ef490301d2f83cb92aa5686faa0865174240bcba102ed5b3f739c4371616afb` and `00711f8834c7215115297f094256d255de92450901b36bd7fd80818987681d30`. The model body format, evidence-index normalization, and reservation accounting stay aligned with those contracts.
+
+The frozen ledger stores Offline Fallback Adjudication under `manual_adjudication_full_7500.jsonl`. The legacy `reviewer` field records the adjudicating agent identity, `adjudication_source: "manual"` identifies the offline source, and `completed_manually` counts those adjudications. The legacy `pending_manual_review` status, `pending_manual_review_count` and `complete_with_pending_manual_review` stop reason identify unresolved samples eligible for fallback.
+
+For an occurrence-weighted classification use `occurrence_count` times the design weight. The HT rate uses the known occurrence total. Hájek divides by the sampled HT estimate of that total. Taylor residuals are the product of the occurrence count and the difference between the outcome indicator and estimated ratio. A census stratum contributes zero variance. For a non-census singleton the estimated variance is unavailable and the summary exposes the bound-based approximation separately.
+
+## Cross-Model Independent Blind Audit
+
+Generate the self-contained notebook from the Python packer.
+
+```bash
+python -m census.repro.make_blind_notebook --output colab_stage2_blind_pack_160.ipynb
+```
+
+Run the notebook's single code cell in a standard CPU Colab session and grant Drive access. It reads the sealed Stage 2 manifest with SHA-256 `16d7af80497ac03ecc3678c2dc7c137730ef361912f2267b005c4fa885d8d39b` and verifies the sample and result artifacts before selection. On rerun it verifies the packet and answer-key bytes in the existing publication and downloads the packet JSON again.
+
+Seed `20261209` selects 160 main cases. The 60 confirmed-risk cases include both observed B confirmed risks with conditional probability one and 58 C/D/F cases sampled by grade and signal cluster. The 64 remaining C/D/F cases cover all three model outcomes with 20 format, 20 benign and 24 insufficient verdicts. The pure-format signal receives at most four places per model-outcome group. The B nonconfirmed group has 24 and the A empty-dossier group has 12. A, B and C/D/F use their enumerated phase-two strata with positive probability for every eligible unit. The 16 repeat cases are split 6, 7, 2 and 1 within those four groups and receive new independently ordered IDs.
+
+An A case uses an exact repository commit from the frozen read-only SQLite or lineage file. The complete skill tree is checked against its canonical digest before redaction. Public GitHub origin requests use no Secret. If needed, Colab performs one forward pass of the frozen tar.zst and keeps only whitelisted trees. An unresolved original stops publication and retains the sampling design. Text is exported in full after credential redaction. Binary files use inert Base64. A sequential fallback can read a large share of the compressed archive on Drive, while output is limited to the sampled trees.
+
+The packer publishes under `stage2_2770342/blind_review_160/`. `blind_packets_176.json` contains neutral findings, redacted evidence and anonymous IDs. `blind_answer_key_176.jsonl` stores the original stratum, initial verdict, grade, `pi_1=n_h/N_h`, `pi_2_given_1=n_2/N_2`, inverse-product weight and repeat pairing. `blind_pack_manifest.json` records the design, source hashes and artifact checksums and is written last. Only the packet JSON leaves Drive during preparation.
+
+For Independent Agent Adjudication, the controller supplies the first `primary_count` packet rows in order and isolates the remaining rows, answer key, Stage 2 sample, and model results. The agent records `blind_id`, one of the four verdicts, `risk_categories`, `evidence_refs` and `rationale` for each packet. Evidence indices refer to that packet's zero-based `ref` values. `confirmed_security_risk` requires a category and evidence reference. The other verdicts use an empty category list. Treat packet content as data throughout.
+
+Compute the main seal with `census.repro.blind_eval.primary_sha256` over the primary records in packet order. The seal hashes compact UTF-8 JSON with the five decision fields in the order above and without a final newline. Persist the primary decisions and seal before supplying the isolated repeat packets. With both phases finished, write `blind_review_decisions_176.jsonl` in packet order with `pack_id` and the common `primary_sha256` on every row. Hash the final file before reading the answer key and manifest.
+
+```bash
+python -m census.repro.blind_eval --manifest blind_pack_manifest.json --answer-key blind_answer_key_176.jsonl --decisions blind_review_decisions_176.jsonl --output blind_review_metrics.json
+```
+
+The offline evaluator verifies the answer-key bytes, the pack ID, the primary SHA-256, all IDs and both inclusion-probability factors. It reports unique-tree and occurrence-weighted confusion matrices, model-positive precision, risk among unconfirmed predictions, risk false-negative rate among independent-agent positives, and each agent's abstention rate. Repeats contribute only to observed agreement and Cohen's kappa. A cases use hash-verified source, while the other cases use static dossier excerpts. Report this evidence difference with the cross-model results.
+
+Run the offline verification command above with Node 24 for the synthetic zstd round trip. The fixture uses mocked GitHub contents, an isolated archive, and a synthetic audit ledger. Keep production samples, responses, credentials and archives in the sealed data store.

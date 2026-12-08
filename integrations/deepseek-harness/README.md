@@ -54,7 +54,7 @@ After removal, the `skill-security-guard` provider and its catalog entry are abs
 - The Bundle itself performs no network requests and has no telemetry.
 - The scanner reads only the target supplied by the user or agent. Public URL input is fetched only when explicitly passed to the scanner.
 - The Bundle adds no upload path of its own. In an LLM-backed Harness profile, skill instructions, shell commands, and scanner output can still be sent to the model provider configured for that profile as part of normal agent operation.
-- This is static analysis, not runtime monitoring, sandboxing, provenance verification, or a substitute for human review.
+- The integration provides static findings. Use separate evidence to establish runtime behavior and package provenance.
 
 ## Reproduce the package tests
 
