@@ -2,7 +2,6 @@ import hashlib
 import io
 import json
 from pathlib import Path
-import re
 import shutil
 import sqlite3
 import subprocess
@@ -76,13 +75,13 @@ class SamplingAndArithmetic(unittest.TestCase):
                              "entries":[{"status":"unknown","tree_digest":key,
                                          "request_sha256":request["request_sha256"],"reserved_tokens":request["reserved_tokens"]}]})
             previous = wave.read_bytes()
-            manual = Path(temp)/"accepted.jsonl"
-            write_jsonl(manual,[{"tree_digest":key,"contract_sha256":stage2_audit.contract_sha256(),
-                                "request_sha256":request["request_sha256"],"reviewer":"fixture",
+            fallback = Path(temp)/"accepted.jsonl"
+            write_jsonl(fallback,[{"tree_digest":key,"contract_sha256":stage2_audit.contract_sha256(),
+                                "request_sha256":request["request_sha256"],"reviewer":"fixture-agent",
                                 "verdict":"insufficient_evidence","risk_categories":[],"evidence_refs":[],"rationale":"fixture"}])
             with patch.object(stage2_audit,"read_sample",return_value=(sample,{"strata":strata})), \
                  patch.object(stage2_audit,"import_calibration",return_value=(cached,0)):
-                summary = stage2_close.close_without_requests(stage,manual,out)
+                summary = stage2_close.close_without_requests(stage,fallback,out)
             self.assertEqual(summary["completed_count"], 5)
             self.assertEqual(summary["completed_manually"], 1)
             self.assertEqual(summary["ht_status"], "complete")
@@ -93,7 +92,7 @@ class SamplingAndArithmetic(unittest.TestCase):
 
 
 class FrozenBlindRoundTrip(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("node"), "Node is needed for the synthetic zstd and offline HTML smoke")
+    @unittest.skipUnless(shutil.which("node"), "Node is needed for the synthetic zstd archive")
     def test_bundled_cell_public_git_and_single_zstd_pass(self):
         with tempfile.TemporaryDirectory(prefix="ssg-blind-fixture-") as temp:
             root = Path(temp)
@@ -108,6 +107,7 @@ class FrozenBlindRoundTrip(unittest.TestCase):
             source = "".join(cells[0]["source"])
             self.assertNotIn("userdata", source)
             self.assertNotIn("DEEPSEEK_API_KEY", source)
+            self.assertIn("files.download(str(output/PACKET_NAME))", source)
             ns = {"__name__":"offline"}
             exec(compile(source, "colab_stage2_blind_pack_160.ipynb", "exec"), ns)
             opens, public = [], []
@@ -130,14 +130,18 @@ class FrozenBlindRoundTrip(unittest.TestCase):
                 return io.BytesIO(decompressed)
 
             output, manifest = ns["pack_project"](
-                root, ns["WORKBENCH_TEMPLATE"], expected_count=len(samples),
+                root, expected_count=len(samples),
                 expected_stage2_sha=None, public_read=public_read, archive_opener=open_zst,
             )
             self.assertEqual(len(public), 12)
             self.assertEqual(len(opens), 1)
             self.assertEqual(manifest["raw_acquisition"], {"github":1,"archive":11})
-            packets = json.loads((output/"blind_packets_176.json").read_bytes())
-            keys = [json.loads(r) for r in (output/"blind_answer_key_176.jsonl").read_bytes().splitlines()]
+            self.assertEqual({p.name for p in output.iterdir()},
+                             {blind_pack.PACKET_NAME, blind_pack.KEY_NAME, blind_pack.RECEIPT_NAME})
+            encoded = (output/blind_pack.PACKET_NAME).read_text(encoding="utf-8")
+            packets = json.loads(encoded)
+            key_path = output/blind_pack.KEY_NAME
+            keys = [json.loads(r) for r in key_path.read_bytes().splitlines()]
             self.assertEqual(packets["primary_count"], 160)
             self.assertEqual(len(packets["packets"]), len(keys), 176)
             self.assertEqual(len({a["blind_id"] for a in keys}), 176)
@@ -149,10 +153,7 @@ class FrozenBlindRoundTrip(unittest.TestCase):
             self.assertEqual(sorted(by_group.values()), [12,24,60,64])
             self.assertEqual(sum(1 for a in keys[:160] if a["rating"] == "B" and
                                  a["model_verdict"] == "confirmed_security_risk" and a["pi_2_given_1"] == 1), 2)
-            rendered = (output/"blind_review_workbench_176.html").read_text(encoding="utf-8")
-            encoded = re.search(r'<script id="pack-data" type="application/json">(.*?)</script>', rendered, re.S)[1]
-            self.assertNotIn("<", encoded)
-            self.assertEqual(json.loads(encoded), packets)
+            self.assertIn("</script><script>INERT()</script>", encoded)
             self.assertNotIn("ghp_1234567890abcdefghijklmnop", encoded)
             self.assertNotIn('"model_verdict"', encoded)
             self.assertNotIn('"rating"', encoded)
@@ -160,25 +161,30 @@ class FrozenBlindRoundTrip(unittest.TestCase):
             self.assertNotIn('"tree_digest"', encoded)
             self.assertNotIn('"risk_categories":', encoded)
             self.assertNotIn('"rule_id":', encoded)
+            self.assertNotIn("PRIVATE-STAGE2-REASON", encoded)
             self.assertEqual(sum(bool(a["files"]) for a in packets["packets"][:160]), 12)
             self.assertTrue(any("HARD-BENIGN fixture" in f["text"] for a in packets["packets"] for f in a["files"]))
             rerun, again = ns["pack_project"](
-                root, ns["WORKBENCH_TEMPLATE"], expected_count=len(samples), expected_stage2_sha=None,
+                root, expected_count=len(samples), expected_stage2_sha=None,
                 public_read=lambda *_: self.fail("idempotent rerun fetched GitHub"),
                 archive_opener=lambda *_: self.fail("idempotent rerun touched the archive"),
             )
             self.assertEqual(rerun, output)
             self.assertEqual(again, manifest)
-            js = re.search(r'<script id="workbench-script">(.*?)</script>', rendered, re.S)[1]
-            checked = subprocess.run(["node","--check","-"], input=js.encode(), capture_output=True)
-            self.assertEqual(checked.returncode, 0, checked.stderr.decode())
-            output_js = Path(__file__).with_name("blind_workbench_smoke.cjs")
-            smoke = subprocess.run(["node", str(output_js)],
-                                   input=json.dumps({"script":js,"pack":packets},ensure_ascii=False).encode(),
-                                   capture_output=True)
-            self.assertEqual(smoke.returncode, 0, smoke.stderr.decode())
-            votes = [json.loads(r) for r in smoke.stdout.decode().splitlines()]
-            scored = blind_eval.evaluate(keys, votes)
+            votes = []
+            for key in keys:
+                is_risk = key["model_verdict"] == "confirmed_security_risk"
+                votes.append({"blind_id":key["blind_id"], "verdict":key["model_verdict"],
+                              "risk_categories":["unsafe_execution"] if is_risk else [],
+                              "evidence_refs":[0] if is_risk else [], "rationale":"Synthetic audit decision"})
+            seal = blind_eval.primary_sha256(votes[:160])
+            votes = [{**v,"pack_id":packets["pack_id"],"primary_sha256":seal} for v in votes]
+            decisions_path, metrics_path = root/"decisions.jsonl",root/"metrics.json"
+            write_jsonl(decisions_path,votes)
+            with patch("sys.argv",["blind_eval","--answer-key",str(key_path),"--decisions",str(decisions_path),
+                                   "--manifest",str(output/blind_pack.RECEIPT_NAME),"--output",str(metrics_path)]):
+                blind_eval.main()
+            scored = json.loads(metrics_path.read_bytes())
             self.assertEqual(scored["primary_count"], 160)
             self.assertEqual(scored["retest"]["n"], 16)
             self.assertEqual(scored["retest"]["agreement"], 1.0)
@@ -220,7 +226,7 @@ class FrozenBlindRoundTrip(unittest.TestCase):
                                         "omitted_files":0,"omitted_issues":0}})
                 out.append({"tree_digest":tree,"rating":g,"tier":"tier3_wild_github","signal_cluster":s,
                             "stratum_id":sid,"occurrence_count":1,"verdict":v,"status":"ok",
-                            "rationale":"PRIVATE-REVIEW-REASON","risk_categories":["unsafe_execution"],
+                            "rationale":"PRIVATE-STAGE2-REASON","risk_categories":["unsafe_execution"],
                             "evidence_refs":[0],"score":17})
         return data,out,raw
 

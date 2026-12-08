@@ -1,4 +1,4 @@
-"""Replay the settled audit and approved manual decisions with network sending locked."""
+"""Replay the settled audit and offline fallback adjudications with network sending locked."""
 import argparse
 import json
 from pathlib import Path
@@ -12,7 +12,6 @@ from .stage2_sampling import file_info
 RESULTS = "stage2_results_full_7500.jsonl"
 PENDING = "stage2_pending_review_full_7500.jsonl"
 SUMMARY = "stage2_summary_full_7500.json"
-MANUAL = "manual_adjudication_full_7500.jsonl"
 MANIFEST = "stage2_frozen_manifest.json"
 LEDGERS = ("ledger_waves","ledger_waves_v2","ledger_calibration_24_v3",
            "ledger_calibration_24_v4","ledger_waves_full_7500_v4")
@@ -35,19 +34,20 @@ def close_without_requests(stage, adjudications, output):
     waves = audit.read_waves(journal)
     contract = audit.contract_sha256()
     before = audit.ledger_view(waves,requests,contract,imported)
-    manual = audit.manual_verdicts(adjudications,requests,before,contract)
-    audit.check((before["done"].keys() | manual.keys()) == requests.keys(), "仍有样本缺确认判定或补判")
+    fallback = audit.fallback_verdicts(adjudications,requests,before,contract)
+    audit.check((before["done"].keys() | fallback.keys()) == requests.keys(), "仍有样本缺有效判定或离线兜底裁定")
     output.mkdir(parents=True,exist_ok=True)
-    original_write, original_manual = audit.atomic_rows,audit.manual_verdicts
-    original_write(output/MANUAL,rows(adjudications))
+    original_write, original_fallback = audit.atomic_rows,audit.fallback_verdicts
+    fallback_name = audit.FALLBACK_ADJUDICATION_FILE
+    original_write(output/fallback_name,rows(adjudications))
 
     def output_only(path, data):
         audit.check(path.parent==stage and path.name in (RESULTS,PENDING,SUMMARY),"闭合期间发生非成果写入")
         return original_write(output/path.name,data)
 
     def approved(path, reqs, state, fingerprint):
-        audit.check(path == stage/MANUAL,"补判路径变化")
-        return original_manual(output/MANUAL,reqs,state,fingerprint)
+        audit.check(path == stage/fallback_name,"离线兜底裁定路径变化")
+        return original_fallback(output/fallback_name,reqs,state,fingerprint)
 
     attempted = 0
 
@@ -56,14 +56,14 @@ def close_without_requests(stage, adjudications, output):
         attempted += 1
         raise RuntimeError("Offline closure has disabled external sending.")
 
-    with patch.object(audit,"atomic_rows",output_only), patch.object(audit,"manual_verdicts",approved), \
+    with patch.object(audit,"atomic_rows",output_only), patch.object(audit,"fallback_verdicts",approved), \
          patch.object(audit,"send_once",blocked), patch.object(urllib.request,"urlopen",blocked), \
          patch.object(urllib.request,"build_opener",blocked), patch.object(socket,"create_connection",blocked):
         audit.run_full(stage,full,design,requests,imported,history,key_loader=blocked)
     summary = json.loads((output/SUMMARY).read_bytes())
     audit.check(attempted==0 and summary["new_known_tokens_this_run"]==0
                 and summary["pending_manual_review_count"]==0 and summary["ht_status"]=="complete"
-                and summary["completed_count"]==len(requests) and summary["completed_manually"]==len(manual)
+                and summary["completed_count"]==len(requests) and summary["completed_manually"]==len(fallback)
                 and summary["unknown_reserved_tokens"]==before["unknown_reserve"],"零调用闭合校验失败")
     if (stage/RESULTS).is_file():
         decisions = {r["tree_digest"]:r for r in rows(output/RESULTS)}
@@ -75,7 +75,7 @@ def close_without_requests(stage, adjudications, output):
         wave_ledgers[name] = {"files":files,"file_count":len(files),
                               "size_bytes":sum(r["size_bytes"] for r in files),
                               "entries_canonical_json":{"size_bytes":len(wire),"sha256":audit.sha(wire)}}
-    outputs = {n:file_info(output/n) for n in (MANUAL,RESULTS,PENDING,SUMMARY)}
+    outputs = {n:file_info(output/n) for n in (fallback_name,RESULTS,PENDING,SUMMARY)}
     for n in ("sample_7500.jsonl","selection_manifest.json","stage2_summary_calibration_24_v4.json",
               "stage2_results_calibration_24_v4.jsonl"):
         if (stage/n).is_file():
@@ -99,10 +99,10 @@ def close_without_requests(stage, adjudications, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage2-dir",type=Path,required=True)
-    parser.add_argument("--manual-adjudication",type=Path,required=True)
+    parser.add_argument("--fallback-adjudication",type=Path,required=True)
     parser.add_argument("--output-dir",type=Path,required=True)
     args = parser.parse_args()
-    close_without_requests(args.stage2_dir,args.manual_adjudication,args.output_dir)
+    close_without_requests(args.stage2_dir,args.fallback_adjudication,args.output_dir)
 
 
 if __name__ == "__main__":

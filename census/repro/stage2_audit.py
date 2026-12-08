@@ -30,6 +30,7 @@ COLLECTOR_COMMIT = "d6f49dd06ee719c5b327df6894d7928110241232"
 FROZEN_MANIFEST_SHA = "7b52d82709ae52a11289521202a1adedef186248114928732947062ea86b5978"
 SCANNER_VERSION = "5.3.0"
 GRADES = "ABCDF"
+FALLBACK_ADJUDICATION_FILE = "manual_adjudication_full_7500.jsonl"
 EXPECTED_INPUTS = {
     "sample_7500.jsonl": "6aef60e76e4af301b5d48c0278b7e07a85018e7f0dbf0d2b3a97f33d479457a9",
     "selection_manifest.json": "94ac310f8652e6b9f1f00325bcb8ee4223b98ae886154bdc8c00bbc2e0e6c48d",
@@ -485,7 +486,7 @@ def import_calibration(out, requests):
     return imported, history
 
 
-def manual_candidate(key, state):
+def fallback_candidate(key, state):
     previous = state["latest"].get(key)
     if previous is None or key in state["done"]:
         return False
@@ -495,27 +496,28 @@ def manual_candidate(key, state):
             (status == "rate_limited" and state["rate_counts"][key] >= MAX_429_ATTEMPTS))
 
 
-def manual_verdicts(path, requests, state, contract):
+def fallback_verdicts(path, requests, state, contract):
     results = {}
     if not path.is_file():
         return results
-    check(path.resolve().parent == path.parent.resolve() and not path.is_symlink(), "人工补判路径越界")
+    check(path.resolve().parent == path.parent.resolve() and not path.is_symlink(), "离线兜底裁定路径越界")
     identity = {"tree_digest", "contract_sha256", "request_sha256", "reviewer"}
     with path.open(encoding="utf-8") as stream:
         for line in stream:
             if not line.strip():
                 continue
             row = json.loads(line)
-            check(isinstance(row, dict) and row.keys() == DECISION_FIELDS | identity, "人工补判字段无效")
+            check(isinstance(row, dict) and row.keys() == DECISION_FIELDS | identity, "离线兜底裁定字段无效")
             key = row["tree_digest"]
-            check(key in requests and key not in results and manual_candidate(key, state),
-                  "只能补判账本中尚无有效判定的待复核样本")
+            check(key in requests and key not in results and fallback_candidate(key, state),
+                  "离线兜底裁定仅适用于账本中尚无有效判定的合格样本")
             request = requests[key]
             check(row["contract_sha256"] == contract and row["request_sha256"] == request["request_sha256"],
-                  f"人工补判请求指纹不一致 {key}")
-            reviewer = row["reviewer"]
-            check(isinstance(reviewer, str) and 0 < len(reviewer.strip()) <= 80, "人工补判须标注复核人")
-            check(isinstance(row["rationale"], str) and row["rationale"].strip(), "人工补判须说明依据")
+                  f"离线兜底裁定请求指纹不一致 {key}")
+            agent_identity = row["reviewer"]
+            check(isinstance(agent_identity, str) and 0 < len(agent_identity.strip()) <= 80,
+                  "离线兜底裁定须标注裁定代理")
+            check(isinstance(row["rationale"], str) and row["rationale"].strip(), "离线兜底裁定须说明依据")
             decision = normalize_decision({k:row[k] for k in DECISION_FIELDS}, request["n_issues"])
             results[key] = {**decision, **{k:row[k] for k in identity}, "status":"ok",
                             "adjudication_source":"manual", "tokens":0}
@@ -551,8 +553,8 @@ def run_full(out, full, design, requests, imported, history, *, key_loader=None)
     check(journal.resolve().parent == out, "全量账本目录路径越界")
     waves = read_waves(journal)
     before = ledger_view(waves, requests, contract, imported)
-    manual = manual_verdicts(out / "manual_adjudication_full_7500.jsonl", requests, before, contract)
-    api_target = [k for k in target if k not in manual]
+    fallback = fallback_verdicts(out / FALLBACK_ADJUDICATION_FILE, requests, before, contract)
+    api_target = [k for k in target if k not in fallback]
     cap = TOTAL_STAGE2_TOKEN_CAP - history
     remaining = cap - before["known_tokens"] - before["unknown_reserve"]
     key = None
@@ -566,11 +568,11 @@ def run_full(out, full, design, requests, imported, history, *, key_loader=None)
         if flush:
             synced()
 
-    print(f"锁定全量 {len(target):,} 条，已有有效判定 {len(before['done']):,}，人工补判 {len(manual):,}，"
+    print(f"锁定全量 {len(target):,} 条，已有有效判定 {len(before['done']):,}，离线兜底裁定 {len(fallback):,}，"
           f"并发 {MAX_WORKERS}，历史用量 {history:,}，总上限 {TOTAL_STAGE2_TOKEN_CAP:,} Token", flush=True)
     outcome = run_batches(api_target, requests, waves, contract, cap, persist,
                           lambda digest, request: send_once(request, key), imported=imported)
-    done = {**outcome["done"], **manual}
+    done = {**outcome["done"], **fallback}
     rows, pending = [], []
     for item in full:
         digest = item["tree_digest"]
@@ -587,7 +589,7 @@ def run_full(out, full, design, requests, imported, history, *, key_loader=None)
                  "line":issues[i]["evidence"]["line"]} for i in refs
             ]
             rows.append(row)
-        elif manual_candidate(digest, outcome):
+        elif fallback_candidate(digest, outcome):
             previous = outcome["latest"][digest]
             if previous["status"] == "auth_error" and outcome["stop_reason"] == "consecutive_service_failures":
                 continue
@@ -600,7 +602,7 @@ def run_full(out, full, design, requests, imported, history, *, key_loader=None)
         "target_count":len(target), "processed_count":len(rows)+len(pending), "completed_count":len(rows),
         "pending_manual_review_count":len(pending), "retryable_or_unstarted_count":len(target)-len(rows)-len(pending),
         "reused_v4_calibration":len(imported), "reused_full_ledger":len(before["done"])-len(imported),
-        "completed_manually":len(manual), "known_tokens_before_full":history,
+        "completed_manually":len(fallback), "known_tokens_before_full":history,
         "known_tokens_full":outcome["known_tokens"], "known_tokens_all_attempts":history+outcome["known_tokens"],
         "new_known_tokens_this_run":outcome["new_known_tokens"], "unknown_reserved_tokens":outcome["unknown_reserve"],
         "reservation_overrun_count":outcome["reservation_overrun_count"],

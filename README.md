@@ -189,7 +189,7 @@ The DeepSeek Harness integration, including its package manifest, source, build 
 
 ## Limits
 
-This is a static scanner. It does not execute skills, monitor runtime behavior, prove package provenance, or replace human security review. Findings are intentionally conservative and should be reviewed before blocking a skill.
+The scanner evaluates static evidence. Before blocking a skill, validate the finding in context. Use separate evidence to establish runtime behavior or package provenance.
 
 ## Contributing
 

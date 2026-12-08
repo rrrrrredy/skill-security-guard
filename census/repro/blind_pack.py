@@ -40,7 +40,6 @@ COMMIT = re.compile(r"[a-f0-9]{40}")
 EXCLUDED = {".git", ".mypy_cache", ".pytest_cache", "__pycache__", "node_modules", "venv", ".venv"}
 KEY_NAME = "blind_answer_key_176.jsonl"
 PACKET_NAME = "blind_packets_176.json"
-HTML_NAME = "blind_review_workbench_176.html"
 RECEIPT_NAME = "blind_pack_manifest.json"
 
 
@@ -439,15 +438,6 @@ def blind_content(item, originals):
             "omitted_files":missing_files,"omitted_findings":missing_findings}
 
 
-def render_workbench(template, pack):
-    token = "__BLIND_PACK_JSON__"
-    check(template.count(token) == 1, "审阅台模板占位符不唯一")
-    wire = packed(pack)
-    for a,b in (("<",r"\u003c"), (">",r"\u003e"), ("&",r"\u0026"), ("\u2028",r"\u2028"), ("\u2029",r"\u2029")):
-        wire = wire.replace(a,b)
-    return template.replace(token,wire)
-
-
 def assemble(main, originals, source_hash):
     primary = sorted(main,key=lambda x:ordering("primary-order",x["item"]["tree_digest"]))
     retest = []
@@ -498,7 +488,7 @@ def atomic_bytes(path, wire):
             temp.unlink(missing_ok=True)
 
 
-def pack_project(root, template, *, expected_count=7500, expected_stage2_sha=STAGE2_MANIFEST_SHA256,
+def pack_project(root, *, expected_count=7500, expected_stage2_sha=STAGE2_MANIFEST_SHA256,
                  public_read=read_public, archive_opener=open_zstd):
     root = root.resolve(strict=True)
     frozen = root/f"frozen_{PROGRESS}"
@@ -514,15 +504,15 @@ def pack_project(root, template, *, expected_count=7500, expected_stage2_sha=STA
     check(source["schema_version"]=="stage2-frozen-manifest.v1" and source["snapshot_progress"]==PROGRESS
           and close["ht_status"]=="complete" and close["target_count"]==close["completed_count"]==expected_count
           and close["pending_manual_review_count"]==0, "Stage 2 尚未完整闭合或快照进度不符")
-    template_sha = sha(template.encode())
     receipt_path = out/RECEIPT_NAME
     if receipt_path.exists():
         receipt = json.loads(checked_file(out,RECEIPT_NAME).read_bytes())
         check(receipt["format"]==PROTOCOL and receipt["seed"]==SEED and receipt["stage2_manifest_sha256"]==source_hash
-              and receipt["html_template_sha256"]==template_sha, "已发布提包的执行契约不一致")
-        check(set(receipt["artifacts"])=={KEY_NAME,PACKET_NAME,HTML_NAME}, "已发布提包的文件项不符")
-        for name, info in receipt["artifacts"].items():
-            check(file_info(checked_file(out,name))==info, f"已发布提包文件校验失败 {name}")
+              and receipt["primary_count"]==PRIMARY_COUNT and receipt["retest_count"]==REPEAT_COUNT,
+              "已发布提包的执行契约不一致")
+        for name in (KEY_NAME,PACKET_NAME):
+            check(name in receipt["artifacts"] and file_info(checked_file(out,name))==receipt["artifacts"][name],
+                  f"已发布提包文件校验失败 {name}")
         return out,receipt
     frozen_raw = checked_file(frozen,"frozen_snapshot_manifest.json").read_bytes()
     check(sha(frozen_raw)==source["stage1_frozen_manifest_sha256"], "Stage 1 冻结清单摘要不符")
@@ -535,12 +525,11 @@ def pack_project(root, template, *, expected_count=7500, expected_stage2_sha=STA
     originals, acquisition = acquire_originals(frozen,freeze_manifest,main,public_read,archive_opener)
     pack,key = assemble(main,originals,source_hash)
     outputs = {KEY_NAME:("".join(packed(x)+"\n" for x in key)).encode(),
-               PACKET_NAME:(packed(pack)+"\n").encode(),
-               HTML_NAME:render_workbench(template,pack).encode()}
+               PACKET_NAME:(packed(pack)+"\n").encode()}
     first = key[:PRIMARY_COUNT]
     receipt = {
         "format":PROTOCOL,"seed":SEED,"pack_id":pack["pack_id"],"stage2_manifest_sha256":source_hash,
-        "stage1_manifest_sha256":sha(frozen_raw),"html_template_sha256":template_sha,
+        "stage1_manifest_sha256":sha(frozen_raw),
         "primary_count":PRIMARY_COUNT,"retest_count":REPEAT_COUNT,
         "groups":dict(Counter(r["group"] for r in first)),"retest_groups":REPEAT_TARGETS,
         "phase2_strata":{r["phase2_stratum"]:{"N":r["phase2_N"],"n":r["phase2_n"],
