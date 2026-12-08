@@ -33,8 +33,13 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Run scanner suite without site packages
         run: python -S -m unittest discover -s tests -p "test_*.py" -v
-      - name: Scan the repository skill
-        run: python -S scripts/scan.py .
+      - name: Scan the distributable skill
+        shell: pwsh
+        run: |
+          $skillArchive = Join-Path $env:RUNNER_TEMP 'skill-security-guard.zip'
+          git archive --format=zip "--output=$skillArchive" HEAD SKILL.md scripts references LICENSE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -S scripts/scan.py $skillArchive
       - name: Install CI-only JSON Schema validator
         run: python -m pip install --disable-pip-version-check jsonschema==4.25.1
       - name: Validate CLI reports against both Draft 2020-12 schemas

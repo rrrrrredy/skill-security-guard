@@ -120,7 +120,7 @@ A successful row contains a batch-relative POSIX source path, scanner version, b
 - Python 3.10+
 - No runtime package dependencies
 
-Every push and pull request runs the core tests with site packages disabled and validates emitted records against both schemas on Ubuntu and Windows with Python 3.10, 3.11 and 3.12. The JSON Schema validator is a CI-only dependency. Bundle inputs additionally trigger the DeepSeek Harness provider and headless tests.
+Every push and pull request runs the core tests with site packages disabled and validates emitted records against both schemas on Ubuntu and Windows with Python 3.10, 3.11 and 3.12. The self-scan covers the distributable skill files in `SKILL.md`, `scripts/`, `references/`, and `LICENSE`. Census tooling has its own test job. The JSON Schema validator is a CI-only dependency. Bundle inputs additionally trigger the DeepSeek Harness provider and headless tests.
 
 ## DeepSeek Harness
 
